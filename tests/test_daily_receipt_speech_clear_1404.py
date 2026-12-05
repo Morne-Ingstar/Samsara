@@ -55,6 +55,8 @@ def test_t10_speech_window_gates_the_1252_hold(
     clock = SimpleNamespace(perf_counter_ns=lambda: now_ns, monotonic=lambda: now_ns / 1e9, sleep=sleep)
     for module in (common, coordinator, daily, probe):
         monkeypatch.setattr(module, 'time', clock)
+    # 1411 runs 1252 before T10. Seed an already-active speech window to keep testing the guard.
+    audio.transition_to(coordinator.SPEAKING)
 
     operations = []
     holds = []
@@ -75,7 +77,6 @@ def test_t10_speech_window_gates_the_1252_hold(
         if operation == 'ticket_lookup':
             return dict(lookup_success=True, has_id=True, has_checkpoint=True)
         if operation == 'ticket':
-            audio.transition_to(coordinator.SPEAKING)
             return dict(dispatch_state='queued', ticket_answer=True, ticket_success=True)
         if operation in {'help', 'desktop_state'}:
             return dict(verified=True)
@@ -86,7 +87,8 @@ def test_t10_speech_window_gates_the_1252_hold(
 
     rows = {row['ticket']: row for row in harness.rows}
     assert rows['T10']['result'] == rows['1254']['result'] == 'PASS'
-    assert operations.index('ticket') < operations.index('wait_for_speech_clear') < operations.index('mouse_down')
+    assert operations.index('wait_for_speech_clear') < operations.index('ticket')
+    assert operations.index('wait_for_speech_clear') < operations.index('mouse_down')
     row = json.loads((harness.artifacts / '1252.json').read_text(encoding='utf-8'))
     if hold_start_ms is None:
         assert holds == []

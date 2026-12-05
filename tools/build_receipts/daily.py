@@ -279,6 +279,9 @@ class DailyHarness(Harness):
         self.launch()
         self.check('T29', 'Settings pace slider to 5 s > Apply & Close > normal restart', self.pace,
                    'Actual Qt controls/signals; no keyboard/UIA; persistence only.')
+        # Even at zero volume T10 can occupy the speech window past the 1252 deadline.
+        self.check('1252', 'Hold capture with zero PCM > release > visible dead-mic notice', self.silent,
+                   'Installed hold silence observer and notice; no physical unplug or stalled-device coverage.')
         self.check('T10', 'hey ava resume ticket T10 via installed executor', self.ticket,
                    'Existing Cockpit reader and reply queue; no voice recognition or audible judgement.')
         self.check('T68', 'game mode on > CPU runtime > game mode off > original model', self.game,
@@ -287,8 +290,6 @@ class DailyHarness(Harness):
                    'One ordinary command and confirmation decision only.')
         self.check('T80', 'Check my mic > quiet and recorded phrase > verify checklist and transcript visibility', self.mic,
                    'Installed capture, metrics, save and UI; controlled recognizer replies; no physical mic or ASR proof.')
-        self.check('1252', 'Hold capture with zero PCM > release > visible dead-mic notice', self.silent,
-                   'Installed hold silence observer and notice; no physical unplug or stalled-device coverage.')
         self.check('1254', 'Mouse 5 callback down > recording > callback up > stopped', self.mouse,
                    'Behaviour below hook boundary, silence only; physical button, global hook and helper IPC NOT COVERED.')
         self.check('1251', 'Continuous DICTATE > synthetic staged draft > visible Re-read', self.reread,
