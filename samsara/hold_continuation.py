@@ -10,6 +10,12 @@ import time
 
 EXPIRY_SECONDS = 90.0
 _WORD = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*", re.UNICODE)
+_LOWERCASE_WORDS = frozenset(
+    "a an the and or but so to of in on at for from with as by into is are was "
+    "were be been being am have has had do does did can could would should "
+    "will went bought store some this that it my your our their then "
+    "live helps help tells tell instead which who because these done ready "
+    "working reviewed finished available".split())
 
 
 @dataclass(frozen=True)
@@ -87,9 +93,7 @@ def _preserve(word, decoded):
         return True
     if len(letters) > 1 and (letters.isupper() or any(c.isupper() for c in letters[1:])):
         return True
-    # Reuse pause cleanup's ordinary vocabulary and pronouns. Unknown words
-    # keep the decoder's capital: a stray capital is safer than a damaged name.
-    from samsara.ava_edit.selection import _LOWERCASE_WORDS
+    # Unknown words keep the decoder's capital to preserve possible names.
     from samsara.ava_edit.pause_cleanup import _SUBJECTS
     if word.casefold() not in _LOWERCASE_WORDS | _SUBJECTS:
         return True
