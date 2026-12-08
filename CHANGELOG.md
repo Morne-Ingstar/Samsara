@@ -6,6 +6,18 @@ All notable changes to Samsara are documented here.
 
 - **Hands-free by voice** - Say the wake word and "hands free" (or "start hands free", "dictate mode") to start hands-free dictation without touching a key; "hands free" also works as a command. Needs the hands-free key set to Toggle.
 
+## [0.43.0] - 2026-12-06
+
+0.43.0 - steadier dictation and hands-free, clearer warnings when the mic or an app gets in the way, and dozens of smaller fixes.
+
+This release brings together 88 commits across the app and its supporting tools.
+
+- Hands-free dictation joins sentences more naturally across pauses, and Mouse 5 hold to talk is more reliable.
+- Samsara tells you when the microphone picks up no sound or an administrator window blocks dictation.
+- Music returns to its previous volume after dictation. Settings are saved more safely, with clearer Apply and Close controls.
+- Use your voice to format text as a bulleted list, numbered list, code block or quote.
+- Turn on the optional “computer” and “hey computer” wake words in Settings. They start off disabled.
+
 ## [0.42.3] - 2026-11-14
 
 0.42.3 - cleaner dictation that keeps more of your words and carries a sentence across holds, easier hands-free, and more voice commands.
