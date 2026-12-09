@@ -1,12 +1,13 @@
 """Received bytes, shared transfers and UI retry, with no Hub or app bootstrap."""
 import ast
+import errno
 import logging
 from pathlib import Path
 import socket
 import sys
 import threading
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -36,11 +37,14 @@ def hub(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, 'faster_whisper', fw)
     monkeypatch.setitem(sys.modules, 'faster_whisper.utils', utils)
     client = ModuleType('huggingface_hub')
-    client.HfApi = lambda: SimpleNamespace(model_info=lambda repo, **kw: SimpleNamespace(
+    client.constants = SimpleNamespace(HF_HUB_DISABLE_IMPLICIT_TOKEN=False)
+    client.get_token = state.get_token = Mock(return_value=None)
+    state.model_info = Mock(return_value=SimpleNamespace(
         sha='fixed-commit', siblings=[SimpleNamespace(rfilename=n, size=s) for n, s in sizes.items()]
         + [SimpleNamespace(rfilename='README.md', size=99999)]))
+    client.HfApi = lambda: SimpleNamespace(model_info=state.model_info)
 
-    def fetch(repo, name, *, revision, local_files_only=False, tqdm_class=None):
+    def fetch(repo, name, *, revision, token, local_files_only=False, tqdm_class=None):
         assert repo == 'Systran/faster-whisper-base' and revision == 'fixed-commit'
         state.calls.append((name, local_files_only))
         if local_files_only:
@@ -54,19 +58,50 @@ def hub(monkeypatch, tmp_path):
                 partial = tmp_path / 'blob.incomplete'
                 partial.touch()
                 for count in (1_000_000, 2_000_000):
-                    bar.update(count)
+                    bar.update(min(count, sizes[name] - bar.n))
                     assert partial.stat().st_size == 0
                 if state.fail:
                     state.initial = bar.n
                     raise OSError('synthetic interrupted download')
                 bar.update(sizes[name] - bar.n)
+            (tmp_path / name).touch()
             state.cached.add(name)
             state.complete = True
         return str(tmp_path / name)
 
-    client.hf_hub_download = fetch
+    client.hf_hub_download = state.fetch = Mock(side_effect=fetch)
+    state.constants = client.constants
     monkeypatch.setitem(sys.modules, 'huggingface_hub', client)
     return state, sizes, tmp_path
+
+
+@pytest.mark.parametrize('credential', ['unreadable', 'readable', 'absent', 'disabled'])
+def test_online_download_reuses_selected_token_for_metadata_and_all_files(hub, credential):
+    state, sizes, path = hub
+    state.cached.clear()
+    state.constants.HF_HUB_DISABLE_IMPLICIT_TOKEN = credential == 'disabled'
+    expected = False
+    if credential == 'readable':
+        expected = 'synthetic-credential'
+        state.get_token.return_value = expected
+    elif credential in ('unreadable', 'disabled'):
+        state.get_token.side_effect = OSError(errno.EINVAL, 'synthetic unreadable credential file')
+
+    assert transfer.fetch_model('base') == str(path)
+
+    if credential == 'disabled':
+        state.get_token.assert_not_called()
+    else:
+        state.get_token.assert_called_once_with()
+    state.model_info.assert_called_once_with('Systran/faster-whisper-base', files_metadata=True,
+                                             token=expected)
+    assert state.fetch.call_args_list[:len(sizes)] == [
+        call('Systran/faster-whisper-base', name, revision='fixed-commit',
+             local_files_only=True, token=expected) for name in sizes
+    ]
+    assert [name for name, local in state.calls if not local] == list(sizes)
+    assert all(request.kwargs['token'] is expected for request in state.fetch.call_args_list)
+    assert all((path / name).is_file() for name in sizes)
 
 
 def test_received_bytes_have_fixed_total_monotonic_percent_and_eta(hub, monkeypatch):
@@ -101,12 +136,15 @@ def test_interruption_and_retry_retains_hub_resume_and_cached_files(hub):
 
 
 def test_cache_lookup_rejects_unfinished_snapshot_without_network(hub):
-    _, _, path = hub
+    state, _, path = hub
     with pytest.raises(FileNotFoundError, match='incomplete'):
         transfer.fetch_model('base', local_files_only=True)
     for name in ('model.bin', 'config.json', 'tokenizer.json'):
         (path / name).touch()
     assert transfer.fetch_model('base', local_files_only=True) == str(path)
+    state.get_token.assert_not_called()
+    state.model_info.assert_not_called()
+    state.fetch.assert_not_called()
 
 
 def test_cached_files_need_no_transfer(hub):

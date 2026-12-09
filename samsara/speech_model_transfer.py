@@ -53,10 +53,17 @@ def fetch_model(model_name, *, local_files_only=False, progress=None):
             raise FileNotFoundError('Speech model snapshot is incomplete')
         return path
 
-    from huggingface_hub import HfApi, hf_hub_download
+    from huggingface_hub import HfApi, constants, get_token, hf_hub_download
     from tqdm.auto import tqdm
     repo_id = model_name if '/' in model_name else _MODELS[model_name]
-    info = HfApi().model_info(repo_id, files_metadata=True)
+    # An explicit False keeps Hub calls from reading the optional credential again.
+    token = False
+    if not constants.HF_HUB_DISABLE_IMPLICIT_TOKEN:
+        try:
+            token = get_token() or False
+        except OSError:
+            pass
+    info = HfApi().model_info(repo_id, files_metadata=True, token=token)
     patterns = ('config.json', 'preprocessor_config.json', 'model.bin',
                 'tokenizer.json', 'vocabulary.*')
     files = [f for f in info.siblings if any(fnmatch(f.rfilename, p) for p in patterns)]
@@ -68,7 +75,8 @@ def fetch_model(model_name, *, local_files_only=False, progress=None):
     # Credit cached files before publishing, so percentage never drops.
     for name in sizes:
         try:
-            cached[name] = hf_hub_download(repo_id, name, revision=info.sha, local_files_only=True)
+            cached[name] = hf_hub_download(repo_id, name, revision=info.sha,
+                                           local_files_only=True, token=token)
             counts[name] = sizes[name]
         except Exception:
             counts[name] = 0
@@ -109,7 +117,7 @@ def fetch_model(model_name, *, local_files_only=False, progress=None):
                 self.n += n or 0
                 publish(name, self.n)
 
-        result = hf_hub_download(repo_id, name, revision=info.sha, tqdm_class=Bytes)
+        result = hf_hub_download(repo_id, name, revision=info.sha, tqdm_class=Bytes, token=token)
         publish(name, sizes[name], initial=True)
     return str(Path(result).parent)
 
