@@ -180,7 +180,8 @@ class TestBuildCommand:
         steps = doc["jobs"]["build-cpu"]["steps"]
         installer_steps = [s for s in steps if "inno" in s.get("name", "").lower()]
         assert len(installer_steps) == 1
-        assert installer_steps[0]["run"].strip() == "tools\\build_installer.cmd manifest.json"
+        # 1437a: the release manifest is generated after Setup so it hashes the finished installer.
+        assert installer_steps[0]["run"].strip() == r"tools\build_installer.cmd"
         uploads = [s for s in steps if s.get("uses", "").startswith("actions/upload-artifact")]
         assert any("SamsaraSetup-*.exe" in str(s["with"]["path"]) for s in uploads)
         release = [s for s in steps if s.get("name") == "Create draft GitHub Release"][0]

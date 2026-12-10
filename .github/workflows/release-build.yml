@@ -246,36 +246,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      - name: Package CPU build
-        id: package
-        shell: pwsh
-        run: |
-          $version = "${{ steps.version.outputs.version }}"
-          $zipName = "Samsara-Windows-$version.zip"
-          Compress-Archive -Path "dist\Samsara\*" -DestinationPath $zipName -CompressionLevel Optimal
-          # NOTE: tools\release_manifest.py provides only the PyInstaller
-          # datas manifest (tracked_tree_datas) used at build time by
-          # scripts\samsara.spec -- it has no SHA-256/hashing helper. The
-          # sidecar below is produced the same way release.yml already does
-          # it, with PowerShell's own Get-FileHash.
-          $checksumName = "$zipName.sha256"
-          $checksum = (Get-FileHash -LiteralPath $zipName -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -LiteralPath $checksumName -Value "$checksum  $zipName" -Encoding ascii
-          $sizeMB = [math]::Round((Get-Item $zipName).Length / 1MB, 1)
-          Write-Host "Packaged $zipName ($sizeMB MB)"
-          Write-Host "SHA-256: $checksum"
-          echo "zip_name=$zipName" >> $env:GITHUB_OUTPUT
-          echo "checksum_name=$checksumName" >> $env:GITHUB_OUTPUT
-
-      - name: Upload build artifact
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        with:
-          name: ${{ steps.package.outputs.zip_name }}
-          path: |
-            ${{ steps.package.outputs.zip_name }}
-            ${{ steps.package.outputs.checksum_name }}
-          retention-days: 30
-
       # ------------------------------------------------------------------
       # Release manifest (33, docs/RELEASE_MANIFEST.md). The nine wake-word
       # models become one downloadable component, packaged from the SAME
@@ -292,10 +262,11 @@ jobs:
           $version = "${{ steps.version.outputs.version }}"
           $zipName = "Samsara-WakeWord-Models-$version.zip"
           $owwDir = 'dist\Samsara\_internal\openwakeword\resources\models'
-          Compress-Archive -Path "$owwDir\*.onnx" -DestinationPath $zipName -CompressionLevel Optimal
+          $zipPath = Join-Path dist $zipName
+          Compress-Archive -Path "$owwDir\*.onnx" -DestinationPath $zipPath -CompressionLevel Optimal
           $checksumName = "$zipName.sha256"
-          $checksum = (Get-FileHash -LiteralPath $zipName -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -LiteralPath $checksumName -Value "$checksum  $zipName" -Encoding ascii
+          $checksum = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath (Join-Path dist $checksumName) -Value "$checksum  $zipName" -Encoding ascii
           Write-Host "Packaged $zipName"
           Write-Host "SHA-256: $checksum"
           echo "zip_name=$zipName" >> $env:GITHUB_OUTPUT
@@ -311,42 +282,80 @@ jobs:
           $source = "dist\Samsara-GestureControl-v$appVersion.zip"
           $zipName = "Samsara-GestureControl-$version.zip"
           if (-not (Test-Path -LiteralPath $source)) { throw "Gesture component missing: $source" }
-          Copy-Item -LiteralPath $source -Destination $zipName
+          $zipPath = Join-Path dist $zipName
+          if ($version -ne "v$appVersion") { Copy-Item -LiteralPath $source -Destination $zipPath }
           $checksumName = "$zipName.sha256"
-          $checksum = (Get-FileHash -LiteralPath $zipName -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -LiteralPath $checksumName -Value "$checksum  $zipName" -Encoding ascii
+          $checksum = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath (Join-Path dist $checksumName) -Value "$checksum  $zipName" -Encoding ascii
           echo "zip_name=$zipName" >> $env:GITHUB_OUTPUT
           echo "checksum_name=$checksumName" >> $env:GITHUB_OUTPUT
+
+      - name: Stage bundled components catalog
+        shell: pwsh
+        run: |
+          python tools\gen_release_manifest.py `
+            --artifacts-dir dist `
+            --tag "${{ steps.version.outputs.version }}" `
+            --repo "${{ github.repository }}" `
+            --catalog-output dist/Samsara/components-catalog.json
+          if ($LASTEXITCODE -ne 0) { throw "Components catalog generation failed" }
+
+      - name: Package CPU build
+        id: package
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $zipName = "Samsara-Windows-$version.zip"
+          $zipPath = Join-Path dist $zipName
+          Compress-Archive -Path "dist\Samsara\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          # NOTE: tools\release_manifest.py provides only the PyInstaller
+          # datas manifest (tracked_tree_datas) used at build time by
+          # scripts\samsara.spec -- it has no SHA-256/hashing helper. The
+          # sidecar below is produced the same way release.yml already does
+          # it, with PowerShell's own Get-FileHash.
+          $checksumName = "$zipName.sha256"
+          $checksum = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath (Join-Path dist $checksumName) -Value "$checksum  $zipName" -Encoding ascii
+          $sizeMB = [math]::Round((Get-Item -LiteralPath $zipPath).Length / 1MB, 1)
+          Write-Host "Packaged $zipName ($sizeMB MB)"
+          Write-Host "SHA-256: $checksum"
+          echo "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+          echo "checksum_name=$checksumName" >> $env:GITHUB_OUTPUT
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ${{ steps.package.outputs.zip_name }}
+          path: |
+            dist/${{ steps.package.outputs.zip_name }}
+            dist/${{ steps.package.outputs.checksum_name }}
+          retention-days: 30
+
+      - name: Build installer (Inno Setup)
+        shell: cmd
+        run: tools\build_installer.cmd
 
       - name: Generate release manifest
         id: manifest
         shell: pwsh
         run: |
           python tools\gen_release_manifest.py `
-            --artifacts-dir . `
+            --artifacts-dir dist `
             --tag "${{ steps.version.outputs.version }}" `
             --repo "${{ github.repository }}" `
             --git-sha "${{ github.sha }}" `
             --output manifest.json
+          if ($LASTEXITCODE -ne 0) { throw "Release manifest generation failed" }
           Get-Content -LiteralPath manifest.json
           echo "manifest_name=manifest.json" >> $env:GITHUB_OUTPUT
-
-      # 34: the installer (installer\samsara.iss). One step: the version comes
-      # from samsara\__init__.py and the component sizes from manifest.json,
-      # both read by tools\build_installer.cmd; Inno Setup 6 is preinstalled on
-      # windows-latest. The setup exe rides along in the manifest artifact
-      # below and on the draft release.
-      - name: Build installer (Inno Setup)
-        shell: cmd
-        run: tools\build_installer.cmd manifest.json
 
       - name: Upload wake-word models artifact
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: ${{ steps.models.outputs.zip_name }}
           path: |
-            ${{ steps.models.outputs.zip_name }}
-            ${{ steps.models.outputs.checksum_name }}
+            dist/${{ steps.models.outputs.zip_name }}
+            dist/${{ steps.models.outputs.checksum_name }}
           retention-days: 30
 
       - name: Upload gesture-control artifact
@@ -354,8 +363,8 @@ jobs:
         with:
           name: ${{ steps.gesture.outputs.zip_name }}
           path: |
-            ${{ steps.gesture.outputs.zip_name }}
-            ${{ steps.gesture.outputs.checksum_name }}
+            dist/${{ steps.gesture.outputs.zip_name }}
+            dist/${{ steps.gesture.outputs.checksum_name }}
           retention-days: 30
 
       - name: Upload release manifest artifact
@@ -406,12 +415,12 @@ jobs:
           overwrite_files: false
           generate_release_notes: true
           files: |
-            ${{ steps.package.outputs.zip_name }}
-            ${{ steps.package.outputs.checksum_name }}
-            ${{ steps.models.outputs.zip_name }}
-            ${{ steps.models.outputs.checksum_name }}
-            ${{ steps.gesture.outputs.zip_name }}
-            ${{ steps.gesture.outputs.checksum_name }}
+            dist/${{ steps.package.outputs.zip_name }}
+            dist/${{ steps.package.outputs.checksum_name }}
+            dist/${{ steps.models.outputs.zip_name }}
+            dist/${{ steps.models.outputs.checksum_name }}
+            dist/${{ steps.gesture.outputs.zip_name }}
+            dist/${{ steps.gesture.outputs.checksum_name }}
             ${{ steps.manifest.outputs.manifest_name }}
             dist/SamsaraSetup-*.exe
             dist/SamsaraSetup-*.exe.sha256

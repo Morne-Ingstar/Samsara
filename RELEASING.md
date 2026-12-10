@@ -19,19 +19,47 @@ Use the local release plan for publication. Keep CI builds as workflow artifacts
    `gh release create addons --title "Samsara add-ons" --notes "Optional component downloads." --latest=false`.
    Keep existing version releases untouched. Copy previously verified packs
    to `addons` once, under their original filenames, with their checksum files.
-2. Build the app and installer; assemble the final portable ZIP.
-   Keep all final files in one artifacts directory. Generate the catalog
-   **after** building; installer bytes must not change after their hash is taken.
-   A provisional local `manifest.json` can supply installer component sizes
-   before building. Re-run the generator afterward for publication.
-3. Run the following, substituting the final directory, version and commit.
-   Omit `--reuse-manifest` on the first build with entirely new packs.
-   A prior manifest explicitly approves its available optional packs for reuse;
-   verify runtime compatibility before supplying it. Absent CUDA stays unavailable
-   unless a local matching CUDA ZIP exists or the approved manifest supplies it.
+2. From the repository root, build the CPU app and prepare the optional pack
+   archives in a fresh artifacts directory. Run the following in PowerShell
+   after preparing the pinned model files and build dependencies. Use the
+   release version from the checkout.
 
    ```powershell
-   python tools/gen_release_manifest.py --artifacts-dir release/final --tag v0.43.1 --app-version 0.43.1 --git-sha <full-commit> --reuse-manifest release/previous-manifest.json --output release/final/manifest.json --publish-plan release/final/upload-plan.json
+   $ErrorActionPreference = 'Stop'
+   $version = '0.43.1'
+   $tag = "v$version"
+   $commit = git rev-parse HEAD
+   if ($LASTEXITCODE -ne 0) { throw 'Could not read the release commit' }
+   python tools/check_release_version.py --expected $tag
+   if ($LASTEXITCODE -ne 0) { throw 'Release version check failed' }
+   Remove-Item Env:INCLUDE_CUDA -ErrorAction SilentlyContinue
+   python -m PyInstaller --clean --noconfirm scripts/samsara.spec
+   if ($LASTEXITCODE -ne 0) { throw 'App build failed' }
+   $artifacts = 'release/final'
+   New-Item -ItemType Directory -Path $artifacts | Out-Null
+   $models = 'dist/Samsara/_internal/openwakeword/resources/models'
+   Compress-Archive -Path "$models/*.onnx" -DestinationPath "$artifacts/Samsara-WakeWord-Models-$tag.zip"
+   Copy-Item -LiteralPath "dist/Samsara-GestureControl-$tag.zip" -Destination $artifacts
+   ```
+
+3. Stage any new, verified CUDA ZIP in `release/final`. If reusing packs, set
+   `$reuse = @('--reuse-manifest', 'release/previous-manifest.json')` in the block
+   below after verifying runtime compatibility. The prior manifest approves its
+   available packs for reuse. CUDA remains unavailable until a matching local
+   ZIP or an approved pin is supplied. Run these commands in the same session.
+   The catalog goes into the app before either distributable is built. The
+   publication manifest hashes both finished distributables.
+
+   ```powershell
+   $reuse = @()
+   python tools/gen_release_manifest.py --artifacts-dir $artifacts --tag $tag --catalog-output dist/Samsara/components-catalog.json @reuse
+   if ($LASTEXITCODE -ne 0) { throw 'Components catalog generation failed' }
+   Compress-Archive -Path 'dist/Samsara/*' -DestinationPath "$artifacts/Samsara-Windows-$tag.zip" -CompressionLevel Optimal
+   tools\build_installer.cmd
+   if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
+   Move-Item -LiteralPath "dist/SamsaraSetup-$version.exe" -Destination $artifacts
+   python tools/gen_release_manifest.py --artifacts-dir $artifacts --tag $tag --git-sha $commit --output "$artifacts/manifest.json" --publish-plan "$artifacts/upload-plan.json" @reuse
+   if ($LASTEXITCODE -ne 0) { throw 'Publication manifest generation failed' }
    ```
 
 4. Read `upload-plan.json`. Upload only missing pack/checksum names from
@@ -81,10 +109,12 @@ Pushing a version tag (`v*`) triggers `.github/workflows/release-build.yml` on a
 3. A trimmed, blocking smoke check (`tools\ci_smoke.py`) launches the frozen
    EXE and requires the explicit startup-complete marker with no unexplained crash. See
    "Why the smoke check is trimmed" below.
-4. `dist\Samsara\*` is zipped as `Samsara-Windows-<tag>.zip`, for example
+4. Package the optional archives and generate `dist/Samsara/components-catalog.json`.
+   Package `dist\Samsara\*` as `Samsara-Windows-<tag>.zip` and compile Setup
+   from the same directory. For example, the portable ZIP is
    `Samsara-Windows-v0.43.1.zip`.
-5. A matching `Samsara-Windows-<version>.zip.sha256` sidecar is generated from
-   the final archive. Build outputs are uploaded as workflow artifacts only.
+5. Generate the release manifest and checksum sidecars from the final artifacts.
+   Tag builds upload the outputs as workflow artifacts.
 
 The `.github/workflows/release.yml` workflow has no automatic trigger. A
 maintainer must manually dispatch it with the successful build run ID, release

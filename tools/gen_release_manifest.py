@@ -27,15 +27,20 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from samsara.components import ADDONS_TAG, SCHEMA_VERSION, load_manifest, validate_manifest  # noqa: E402
+from samsara.components import (  # noqa: E402
+    ADDONS_TAG, SCHEMA_VERSION, load_manifest, validate_component, validate_manifest,
+)
 from tools.release_preflight import OWW_MODELS, _sha256  # noqa: E402
 
 DEFAULT_REPO = "Morne-Ingstar/Samsara"
+CATALOG_SCHEMA_VERSION = 1
+CATALOG_FILENAME = "components-catalog.json"
 OWW_MODELS_DIR_IN_DIST = Path("_internal") / "openwakeword" / "resources" / "models"
 
 # Assets this workflow does not build, pinned by URL, size and SHA-256 the
@@ -185,11 +190,9 @@ def git_commit_date(git_sha: str, project_root: Path = PROJECT_ROOT) -> str:
     return datetime.fromisoformat(stamp).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def build_manifest(*, artifacts_dir, tag: str, repo: str, git_sha: str, build_date: str,
-                   app_version: str, specs=None, pins=None, hasher=_sha256,
-                   verify_models=verify_wake_word_archive, reuse_manifest=None) -> dict:
-    """The manifest document. Raises ManifestGenerationError rather than
-    emit a missing artifact or a placeholder hash."""
+def _resolve_components(*, artifacts_dir, tag, repo, app_version, specs=None, pins=None,
+                        hasher=_sha256, verify_models=verify_wake_word_archive,
+                        reuse_manifest=None, include_core=True) -> list:
     artifacts_dir = Path(artifacts_dir)
     pins = PINNED_ASSETS if pins is None else pins
     reused = {}
@@ -201,6 +204,8 @@ def build_manifest(*, artifacts_dir, tag: str, repo: str, git_sha: str, build_da
                   if c["available"] and c["id"] != "core"}
     components = []
     for spec in (component_specs(tag) if specs is None else specs):
+        if not include_core and spec["id"] == "core":
+            continue
         entry = dict(spec)
         if (entry["id"] in reused and
                 (not (artifacts_dir / entry["filename"]).is_file()
@@ -254,13 +259,47 @@ def build_manifest(*, artifacts_dir, tag: str, repo: str, git_sha: str, build_da
         # Download plus unpack: the archive and its contents, rounded up.
         entry["min_disk_bytes"] = entry["size_bytes"] * 2
         components.append(entry)
+    return sorted(components, key=lambda c: c["id"])
+
+
+def build_components_catalog(*, artifacts_dir, tag: str, repo: str, app_version: str,
+                             reuse_manifest=None, verify_models=verify_wake_word_archive) -> dict:
+    """Resolve optional packs before the application distributables exist."""
+    components = _resolve_components(
+        artifacts_dir=artifacts_dir, tag=tag, repo=repo, app_version=app_version,
+        reuse_manifest=reuse_manifest, verify_models=verify_models, include_core=False,
+    )
+    for index, component in enumerate(components):
+        problems = validate_component(component, index)
+        if problems:
+            raise ManifestGenerationError("generated catalog is invalid: " + "; ".join(problems))
+        component["release_tag"] = (
+            urlsplit(component["url"]).path.rsplit("/", 2)[-2] if component["available"] else None
+        )
+        if component["id"] == "cuda-pack":
+            component["description"] = "Faster transcription on an NVIDIA GPU."  # PLACEHOLDER COPY (1437a)
+    return dict(schema_version=CATALOG_SCHEMA_VERSION, app_version=app_version,
+                release_tag=tag, components=components)
+
+
+def build_manifest(*, artifacts_dir, tag: str, repo: str, git_sha: str, build_date: str,
+                   app_version: str, specs=None, pins=None, hasher=_sha256,
+                   verify_models=verify_wake_word_archive, reuse_manifest=None) -> dict:
+    """The manifest document. Raises ManifestGenerationError rather than
+    emit a missing artifact or a placeholder hash."""
+    artifacts_dir = Path(artifacts_dir)
+    components = _resolve_components(
+        artifacts_dir=artifacts_dir, tag=tag, repo=repo, app_version=app_version,
+        specs=specs, pins=pins, hasher=hasher, verify_models=verify_models,
+        reuse_manifest=reuse_manifest,
+    )
     doc = {
         "schema_version": SCHEMA_VERSION,
         "app_version": app_version,
         "release_tag": tag,
         "build_date": build_date,
         "git_sha": git_sha,
-        "components": sorted(components, key=lambda c: c["id"]),
+        "components": components,
     }
     installer_name = version_release_filenames(tag)[0]
     installer = artifacts_dir / installer_name
@@ -347,21 +386,39 @@ def main(argv=None) -> int:
     parser.add_argument("--artifacts-dir", required=True, help="directory holding the built ZIPs")
     parser.add_argument("--tag", required=True, help="release tag the assets live under, e.g. v0.23.0-beta.1")
     parser.add_argument("--repo", default=DEFAULT_REPO, help="GitHub owner/name (default %(default)s)")
-    parser.add_argument("--git-sha", required=True, help="full commit sha of the build")
+    parser.add_argument("--git-sha", help="full commit sha of the build (required for the release manifest)")
     parser.add_argument("--build-date", default=None,
                         help="ISO 8601 UTC; default: the committer date of --git-sha")
     parser.add_argument("--app-version", default=None, help="default: samsara.__version__")
-    parser.add_argument("--output", default="manifest.json", help="local build manifest (not a version Release asset)")
+    outputs = parser.add_mutually_exclusive_group()
+    outputs.add_argument("--output", help="local build manifest (default: manifest.json)")
+    outputs.add_argument("--catalog-output", type=Path,
+                         help=f"write only the bundled catalog, e.g. dist/Samsara/{CATALOG_FILENAME}")
     parser.add_argument("--reuse-manifest", help="local prior manifest; explicitly approve its available packs for reuse")
     parser.add_argument("--publish-plan", help="write exact two-release upload lists; requires the final signed installer")
     parser.add_argument("--overlap-audit", help="write a per-file core/add-on hash audit (local ZIPs only)")
     args = parser.parse_args(argv)
+    if args.catalog_output:
+        if args.publish_plan or args.overlap_audit:
+            parser.error("--catalog-output cannot be used with --publish-plan or --overlap-audit")
+    elif not args.git_sha:
+        parser.error("--git-sha is required for the release manifest")
+    args.output = args.output or "manifest.json"
     try:
+        reuse_manifest = load_manifest(Path(args.reuse_manifest).resolve()) if args.reuse_manifest else None
+        app_version = args.app_version or read_app_version()
+        if args.catalog_output:
+            catalog = build_components_catalog(
+                artifacts_dir=args.artifacts_dir, tag=args.tag, repo=args.repo,
+                app_version=app_version, reuse_manifest=reuse_manifest,
+            )
+            args.catalog_output.write_text(dumps(catalog), encoding="utf-8", newline="\n")
+            print(f"[OK] wrote {args.catalog_output}")
+            return 0
         doc = build_manifest(
             artifacts_dir=args.artifacts_dir, tag=args.tag, repo=args.repo, git_sha=args.git_sha,
             build_date=args.build_date or git_commit_date(args.git_sha),
-            app_version=args.app_version or read_app_version(),
-            reuse_manifest=load_manifest(Path(args.reuse_manifest).resolve()) if args.reuse_manifest else None,
+            app_version=app_version, reuse_manifest=reuse_manifest,
         )
         if args.publish_plan:
             if args.tag != f"v{doc['app_version']}":
