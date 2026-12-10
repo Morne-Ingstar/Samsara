@@ -4,7 +4,7 @@ import copy
 from functools import wraps
 from samsara.config_defaults import cfg_get
 from samsara.config_schema import SETTINGS_SCHEMA
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtWidgets import QCheckBox, QGridLayout, QLabel, QLineEdit, QWidget, QSizePolicy, QPushButton, QVBoxLayout
 from .presentation import SettingRow, CleanComboBox
 from .audio_page import open_mic_setup_guide as open_microphone_guide
@@ -349,6 +349,133 @@ def refresh_corrections_prerequisite(owner):
     widgets["sc_prerequisite"].setText(text)
 
 
+class _CudaPackLanding(QObject):
+    """Reveal the pack when the existing Components catalog has a row for it."""
+
+    def __init__(self, owner, page, components):
+        super().__init__(page)
+        self.owner = owner
+        self.page = page
+        self.components = components
+        components._rows_host.installEventFilter(self)
+        QTimer.singleShot(0, self, self.land)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.LayoutRequest:
+            QTimer.singleShot(0, self, self.land)
+        return False
+
+    def land(self):
+        components = self.components
+        if self.owner._stack.currentWidget() is not self.page:
+            self.deleteLater()
+            return
+        pack = components._rows.get("cuda-pack")
+        target = pack["get"] if pack else components._check_btn
+        self.page.ensureWidgetVisible(target, 0, 12)
+        if target.isEnabled():
+            target.setFocus(Qt.FocusReason.OtherFocusReason)
+        if pack:
+            self.deleteLater()
+
+
+def _add_speech_device(owner):
+    from samsara.cuda_detect import request_cuda_status
+    from samsara.game_mode import _model_device
+    from samsara.runtime import thread_registry
+    from samsara.ui import theme
+    from samsara.ui.first_run_qt import nvidia_gpu_present
+
+    model_row = owner._rows_by_widget["model_combo"]
+    block = QWidget(model_row)
+    column = QVBoxLayout(block)
+    column.setContentsMargins(0, theme.SPACE_1, 0, 0)
+    column.setSpacing(theme.SPACE_1)
+    status = QLabel()
+    status.setObjectName("speechDeviceStatus")
+    status.setProperty("role", "label")
+    detail = QLabel()
+    detail.setObjectName("speechDeviceDetail")
+    detail.setProperty("role", "description")
+    for label in (status, detail):
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        column.addWidget(label)
+
+    # PLACEHOLDER COPY (1436b)
+    get_gpu = QPushButton("Get GPU speed")
+    get_gpu.setObjectName("getGpuSpeed")
+    get_gpu.setToolTip("Open Components to find the CUDA pack.")
+    get_gpu.setProperty("settingsToolAction", True)
+    get_gpu.setFixedHeight(theme.HIT_TARGET_MIN)
+    get_gpu.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+    column.addWidget(get_gpu, alignment=Qt.AlignmentFlag.AlignLeft)
+    model_row.grid.addWidget(block, 2, 0, 1, 3)
+
+    def open_gpu_pack():
+        owner.open_tool("Components")
+        page = owner._tool_pages["Components"]
+        previous = page.findChild(_CudaPackLanding)
+        if previous is None:
+            _CudaPackLanding(owner, page, owner._components_page)
+        else:
+            QTimer.singleShot(0, previous, previous.land)
+
+    get_gpu.clicked.connect(open_gpu_pack)
+    pack_ready = None
+    gpu_present = None
+    app = owner.app
+
+    def refresh():
+        model = getattr(app, "model", None)
+        device = _model_device(model, getattr(app, "device_type", None)) if model is not None else None
+        note = ""
+        can_offer_gpu = device == "cpu" and gpu_present is True
+        if device == "cuda":
+            text = "Speech runs on: NVIDIA GPU"
+        elif device == "cpu":
+            text = "Speech runs on: CPU"
+            if getattr(getattr(app, "_game_mode", None), "active", False):
+                note = "Game mode is using the CPU."
+            elif app.config.get("device") == "cuda":
+                if pack_ready is False and gpu_present is True:
+                    note = "Your NVIDIA GPU isn't being used because the GPU add-on is missing or incomplete."
+                else:
+                    note = "Speech is using the CPU even though NVIDIA GPU is selected."
+            if can_offer_gpu:
+                note = (note + " An NVIDIA GPU can run larger, more accurate models faster.").strip()
+        else:
+            text = ("Speech model is loading." if getattr(app, "loading_model", False)
+                    else "Speech model is not ready.")
+        for label, value in ((status, text), (detail, note)):
+            if label.text() != value:
+                label.setText(value)
+        detail.setVisible(bool(note))
+        get_gpu.setVisible(can_offer_gpu)
+
+    def hardware_ready(available, present):
+        nonlocal pack_ready, gpu_present
+        pack_ready, gpu_present = available, present
+        refresh()
+
+    deliver = owner._visit_callback(hardware_ready, block)
+
+    def check_hardware(available, _message):
+        # The CUDA callback can run inline for a cached result. The independent
+        # hardware probe may invoke Windows hardware discovery.
+        def probe():
+            owner._post_visit_result(deliver, (available, nvidia_gpu_present()))
+
+        thread_registry.spawn("settings-dictation-gpu", probe, daemon=True)
+
+    refresh()
+    request_cuda_status(check_hardware)
+    timer = QTimer(block)
+    timer.setInterval(500)
+    timer.timeout.connect(lambda: refresh() if block.isVisible() else None)
+    timer.start()
+
+
 def build(owner):
     sends = CleanComboBox()
     sends.addItem("When I say send", "staged")
@@ -370,6 +497,7 @@ def build(owner):
 
     owner._source_saves['general'][0] = save_sends
     page = owner.make_page(TITLE, SUBTITLE, BASE, ADVANCED)
+    _add_speech_device(owner)
     sends_row = owner._rows_by_widget["hands_free_send_mode"]
     paste_word = cfg_get(owner.app.config, "command_mode.dictate_commit_word") or _DEFAULT_PASTE_WORD
     description = _HANDS_FREE_SENDS.format(word=paste_word)
