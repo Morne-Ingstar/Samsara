@@ -8,7 +8,7 @@ Hands-free dictation lets you speak a thought, then send it to the text box you'
 
 Samsara is free. No word limits, subscriptions, or paid feature tiers—and no email address or username required.
 
-**[Download for Windows](https://github.com/Morne-Ingstar/Samsara/releases/download/v0.43.0/SamsaraSetup-0.43.0.exe)**
+**[Download for Windows](https://github.com/Morne-Ingstar/Samsara/releases/download/v0.43.1/SamsaraSetup-0.43.1.exe)**
 · [Website](https://morneis.com/samsara)
 · [Discord](https://discord.gg/tPYvf369hQ)
 
@@ -54,8 +54,8 @@ or **“double click 7.”**
 | --- | --- |
 | [**Latest published release**](https://github.com/Morne-Ingstar/Samsara/releases/latest) | Install the published Windows build. |
 
-v0.43.0 is the current release. Its download filenames are
-listed in the [install guide](Docs/INSTALL.md); its [release page](https://github.com/Morne-Ingstar/Samsara/releases/tag/v0.43.0)
+v0.43.1 is the current release. Its download filenames are
+listed in the [install guide](Docs/INSTALL.md); its [release page](https://github.com/Morne-Ingstar/Samsara/releases/tag/v0.43.1)
 offers the installer and portable ZIP.
 
 Samsara is still evolving; “public release” does not mean every workflow is

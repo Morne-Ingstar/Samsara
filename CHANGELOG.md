@@ -6,6 +6,13 @@ All notable changes to Samsara are documented here.
 
 - **Hands-free by voice** - Say the wake word and "hands free" (or "start hands free", "dictate mode") to start hands-free dictation without touching a key; "hands free" also works as a command. Needs the hands-free key set to Toggle.
 
+## [0.43.1] - 2026-12-09
+
+0.43.1 - a smoother first launch after installing, and a fix for continuing a hold-to-talk sentence.
+
+- Launching Samsara from Setup and downloading speech on first launch are more reliable.
+- Hold to talk can continue a sentence across holds again.
+
 ## [0.43.0] - 2026-12-06
 
 0.43.0 - steadier dictation and hands-free, clearer warnings when the mic or an app gets in the way, and dozens of smaller fixes.

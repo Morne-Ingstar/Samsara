@@ -10,15 +10,15 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCUMENTS = (ROOT / "README.md", ROOT / "PRIVACY.md", ROOT / "RELEASING.md",
              *sorted((ROOT / "Docs").rglob("*.md")))
 RELEASE_ASSETS = frozenset({
-    # 1427: pin the current release; retain historical release checks.
-    "SamsaraSetup-0.43.0.exe",
-    "SamsaraSetup-0.43.0.exe.sha256",
-    "Samsara-Windows-v0.43.0.zip",
-    "Samsara-Windows-v0.43.0.zip.sha256",
-    "Samsara-GestureControl-v0.43.0.zip",
-    "Samsara-GestureControl-v0.43.0.zip.sha256",
-    "Samsara-WakeWord-Models-v0.43.0.zip",
-    "Samsara-WakeWord-Models-v0.43.0.zip.sha256",
+    # 1441b: pin the current release and retain historical release checks.
+    "SamsaraSetup-0.43.1.exe",
+    "SamsaraSetup-0.43.1.exe.sha256",
+    "Samsara-Windows-v0.43.1.zip",
+    "Samsara-Windows-v0.43.1.zip.sha256",
+    "Samsara-GestureControl-v0.43.1.zip",
+    "Samsara-GestureControl-v0.43.1.zip.sha256",
+    "Samsara-WakeWord-Models-v0.43.1.zip",
+    "Samsara-WakeWord-Models-v0.43.1.zip.sha256",
     "manifest.json",
 })
 
@@ -62,7 +62,7 @@ def asset_error(target):
     tag, _, asset = unquote(parsed.path[len(prefix):]).partition("/")
     # Current download links must target this release's exact assets. Historical
     # filenames in prose (e.g. the separate CUDA pack) are not current links.
-    if tag == "v0.43.0" and asset in RELEASE_ASSETS:
+    if tag == "v0.43.1" and asset in RELEASE_ASSETS:
         return None
     return f"unexpected release target: {target}"
 
@@ -84,15 +84,15 @@ def test_readme_does_not_offer_an_old_beta_as_current():
     assert not re.search(r"releases/(?:tag|download)/[^\s)]*beta", text)
 
 
-# 1427: retain the existing case IDs across the release bump.
+# 1441b: retain the existing case IDs across the release bump.
 def prior_release_case_id(value):
-    return value.replace("0.43.0", "0.42.3")
+    return value.replace("0.43.1", "0.42.3")
 
 
 @pytest.mark.parametrize("target", [
-    "https://github.com/Morne-Ingstar/Samsara/releases/download/v0.43.0/SamsaraSetup-v0.43.0.exe",
-    "https://github.com/Morne-Ingstar/Samsara/releases/download/v0.43.0/Samsara-Windows-0.43.0.zip",
-    "https://github.com/Morne-Ingstar/Samsara/releases/download/latest/Samsara-Windows-v0.43.0.zip",
+    "https://github.com/Morne-Ingstar/Samsara/releases/download/v0.43.1/SamsaraSetup-v0.43.1.exe",
+    "https://github.com/Morne-Ingstar/Samsara/releases/download/v0.43.1/Samsara-Windows-0.43.1.zip",
+    "https://github.com/Morne-Ingstar/Samsara/releases/download/latest/Samsara-Windows-v0.43.1.zip",
 ], ids=prior_release_case_id)
 def test_wrong_download_names_are_rejected(target):
     assert asset_error(target)
@@ -100,4 +100,4 @@ def test_wrong_download_names_are_rejected(target):
 
 @pytest.mark.parametrize("asset", sorted(RELEASE_ASSETS), ids=prior_release_case_id)
 def test_exact_release_download_names_are_accepted(asset):
-    assert asset_error(f"https://github.com/Morne-Ingstar/Samsara/releases/download/v0.43.0/{asset}") is None
+    assert asset_error(f"https://github.com/Morne-Ingstar/Samsara/releases/download/v0.43.1/{asset}") is None
