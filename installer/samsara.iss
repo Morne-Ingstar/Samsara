@@ -89,13 +89,41 @@ Name: "{autodesktop}\{#AppName}";  Filename: "{app}\{#AppExeName}"; IconFilename
 Name: "startmenushortcut"; Description: "Create a Start Menu shortcut"; GroupDescription: "Additional shortcuts:"; Flags: checkedonce
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
-[Run]
-Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
-
 [Code]
 var
+  LaunchSamsaraCheck: TNewCheckBox;
   UninstallCloseCancelled: Boolean;
   UninstallWipeData: Boolean;
+
+function GetShellWindow(): HWND;
+  external 'GetShellWindow@user32.dll stdcall';
+
+procedure LaunchFromDesktopExplorer();
+var
+  Shell, Windows, Desktop, DesktopShell, DesktopClass: Variant;
+  WindowClass: Cardinal;
+begin
+  try
+    if GetShellWindow() = 0 then
+      RaiseException('The interactive desktop shell is unavailable.');
+
+    { IShellWindows.Item interprets VT_UI4 as a window class. Use the
+      desktop view's Application so Explorer makes the ShellExecute call. }
+    WindowClass := 8; { SWC_DESKTOP }
+    DesktopClass := WindowClass;
+    Shell := CreateOleObject('Shell.Application');
+    Windows := Shell.Windows();
+    Desktop := Windows.Item(DesktopClass);
+    DesktopShell := Desktop.Document.Application;
+    DesktopShell.ShellExecute(ExpandConstant('{app}\{#AppExeName}'), '',
+      ExpandConstant('{app}'), 'open', SW_SHOWNORMAL);
+  except
+    Log('Could not launch Samsara through the desktop Explorer: ' + GetExceptionMessage());
+    { PLACEHOLDER COPY (1439) }
+    MsgBox('Samsara was installed. Open it from the Windows Start menu or open ' +
+      'Samsara.exe in the installation folder.', mbInformation, MB_OK);
+  end;
+end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
@@ -103,11 +131,24 @@ begin
     WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 +
       'Optional components can be added any time from Settings.';
     WizardForm.FinishedLabel.AdjustHeight();
-    WizardForm.RunList.Top := WizardForm.FinishedLabel.Top +
-      WizardForm.FinishedLabel.Height + ScaleY(16);
-    WizardForm.RunList.Height := WizardForm.FinishedPage.ClientHeight -
-      WizardForm.RunList.Top;
+
+    if WizardSilent() or WizardForm.YesRadio.Visible then exit;
+    LaunchSamsaraCheck := TNewCheckBox.Create(WizardForm);
+    LaunchSamsaraCheck.Parent := WizardForm.FinishedPage;
+    LaunchSamsaraCheck.Caption := ExpandConstant('{cm:LaunchProgram,{#AppName}}');
+    LaunchSamsaraCheck.SetBounds(WizardForm.FinishedLabel.Left,
+      WizardForm.FinishedLabel.Top + WizardForm.FinishedLabel.Height + ScaleY(16),
+      WizardForm.FinishedLabel.Width, WizardForm.YesRadio.Height);
+    LaunchSamsaraCheck.Checked := True;
   end;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (CurPageID <> wpFinished) or WizardSilent() then exit;
+  if LaunchSamsaraCheck = nil then exit;
+  if LaunchSamsaraCheck.Checked then LaunchFromDesktopExplorer();
 end;
 
 function InitializeUninstall(): Boolean;
