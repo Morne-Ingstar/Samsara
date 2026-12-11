@@ -12,6 +12,7 @@ def apply_compact_layout(home, width):
         home._roomy_stat_spacing = home._words_card.layout().spacing()
         home._roomy_stat_margins = home._words_card.layout().contentsMargins()
     home._destination_heading.setVisible(not compact)
+    home._content.layout().setSpacing(4 if compact else 8)
     home._notice_card.layout().setContentsMargins(16, 8 if compact else 16, 16, 8 if compact else 16)
     for card in (home._words_card, home._infinity_card):
         layout = card.layout()

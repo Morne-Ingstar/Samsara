@@ -579,9 +579,9 @@ class TestProblemNotice:
         font.setPointSizeF(old_size * scale)
         qapp.setFont(font)
         try:
-            # Queue 843 moved the version to the sidebar; keep containment at large text.
+            # 1459: keep the version inside the wordmark header at large text.
             win = _hub(qapp)
-            home = win.findChild(QWidget, "hubSidebar")
+            home = win.findChild(QWidget, "hubHeader")
             version = home.findChild(QWidget, "runningVersion")
             assert version is not None
             top_left = version.mapTo(home, version.rect().topLeft())
@@ -997,7 +997,8 @@ class TestIdentityLinks:
         home._footer.setFixedSize(200, home._footer.heightForWidth(200))
         home._footer.arrange()
         assert home._footer.height() > wide_height
-        assert home._links_row.y() >= home._creed.height() + 8
+        # 1459: the links start directly under the creed and wrap as needed.
+        assert home._links_row.y() > home._creed.geometry().bottom()
 
 
 
@@ -1408,7 +1409,8 @@ class TestTheNameIsSaidOnce:
         assert win._header_mark.width() == main_window_qt.HEADER_MARK_PX
         # 101: the word follows the mark across a 12 px gap, in that order.
         assert layout.itemAt(1).spacerItem() is not None
-        assert layout.itemAt(2).widget().objectName() == "hubWordmark"
+        # 1459: the wordmark leads the row that also contains the version.
+        assert layout.itemAt(2).layout().itemAt(0).widget().objectName() == "hubWordmark"
 
     def test_home_body_carries_no_second_title_either(self, page):
         """The body never gets to say it: the tagline slot is the top of the
@@ -1863,10 +1865,11 @@ class TestTheExampleStripInTheHub:
         can clip."""
         win = _hub(qapp, monkeypatch, width=size[0], height=size[1])
         strip = win._example_strip
-        whole = command_marquee.example_phrases(
-            command_catalog.load_catalog_json(), count=10000)
-        longest = max(whole, key=len)
-        strip._phrases = [longest] + [p for p in strip.phrases if p != longest]
+        # 1459: the hub reserves space for its curated examples.
+        metrics = QFontMetrics(strip.label.font())
+        longest = max(strip.phrases, key=lambda phrase: metrics.horizontalAdvance(
+            command_marquee.example_text(phrase)))
+        strip._phrases = [longest, *(phrase for phrase in strip.phrases if phrase != longest)]
         strip._apply(0, step=1)
         qapp.processEvents()
         metrics = QFontMetrics(strip.label.font())

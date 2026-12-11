@@ -334,7 +334,7 @@ ICON_GLYPHS = {
     "home": chr(0x2302),        # house
     "commands": chr(0x003E),    # terminal prompt
     "history": chr(0x21BA),     # anticlockwise arrow
-    "dictionary": chr(0x2261),  # three lines
+    "dictionary": chr(0x1F4D8),  # closed book, paired with the Guides open book
     "settings": chr(0x2699),    # gear
     "windows": chr(0x25A3),     # square in square
     "hands_free": chr(0x25C9),  # fisheye
@@ -441,9 +441,8 @@ def whats_new_note(seen_version: Optional[str], path: Optional[Path] = None,
     return version, sentence
 
 
-#: The identity strip's small text links (89). Small TEXT links, never
-#: cards: they sit in the strip beside the creed and must not add a row of
-#: their own. (visible label, URL). The URLs are the ones the rest of the
+#: The small text links below the creed (visible label, URL).
+#: The URLs are the ones the rest of the
 #: app already publishes -- support_feedback.DOCUMENTATION_URL, the repo the
 #: updater polls, and the Ko-fi address in funding.json -- so there is one
 #: place each address is true.
@@ -1947,7 +1946,7 @@ class HomePage(QWidget):
         return box
 
     def _build_identity_strip(self) -> QWidget:
-        """Content-sized stats and the existing animated support sentence (861)."""
+        """Content-sized stats."""
         box = QWidget()
         box.setStyleSheet("background: transparent;")
         lay = QVBoxLayout(box)
@@ -1986,17 +1985,6 @@ class HomePage(QWidget):
         self._stat_size = None
         self._words_val.setText("0")
 
-        from samsara.ui.widgets.spin_word_label import SpinWordLabel
-        from PySide6.QtGui import QFontMetrics
-        support = SpinWordLabel(SUPPORT_LINE, word="spins")
-        support.setStyleSheet(_label_css("note", theme.DATA_TEXT_SECONDARY, 400))
-        support.setWordWrap(True)
-        support.setAccessibleName(SUPPORT_LINE)
-        support.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        support.ensurePolished()
-        support.setMinimumHeight(QFontMetrics(support.font()).horizontalAdvance("spins") + 2)
-        support.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self._support_text = support
         self._stat_w = max(_px(158), self._stat_w)
         self._stat_h = max(_px(88), self._stat_h)
         self._relayout_identity(CONTENT_MAX_W)
@@ -2022,22 +2010,14 @@ class HomePage(QWidget):
         """Stats follow activity; only the footer consumes spare window height (861)."""
         self._fit_stat_cards(width)
         grid = self._identity_grid
-        for widget in (self._words_card, self._infinity_card, self._support_text):
+        for widget in (self._words_card, self._infinity_card):
             grid.removeWidget(widget)
-        for c in range(3):
-            grid.setColumnStretch(c, 0)
         stacked = 2 * self._stat_floor + GRID > width
         grid.addWidget(self._words_card, 0, 0, Qt.AlignmentFlag.AlignLeft)
         grid.addWidget(self._infinity_card, int(stacked), 0 if stacked else 1,
                        Qt.AlignmentFlag.AlignLeft)
         grid.setColumnStretch(2, 1)
         grid.setVerticalSpacing(8)
-        support_width = self._support_text.sizeHint().width()
-        if not stacked and 2 * self._stat_size[0] + 2 * GRID + support_width <= width:
-            grid.addWidget(self._support_text, 0, 2)
-        else:
-            grid.addWidget(self._support_text, 2 if stacked else 1, 0, 1, 3)
-        self._identity_rows = 2
 
     def _stat_card(self, label: str, value: str, color: str) -> tuple:
         from samsara.ui.stats_qt import StatsCard
@@ -2335,7 +2315,8 @@ class HomePage(QWidget):
             self._footer.setFixedHeight(footer_height)
             self._footer_host.setVisible(not in_scroll)
             self._footer_host.setFixedHeight(footer_height + 12)
-            self._scroll.widget().layout().setContentsMargins(28, 12 if self._compact_layout else 24, 28, 12)
+            self._scroll.widget().layout().setContentsMargins(
+                28, 6 if self._compact_layout else 24, 28, 6 if self._compact_layout else 12)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)

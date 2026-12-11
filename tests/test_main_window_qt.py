@@ -176,8 +176,12 @@ class TestHeaderMark:
         widgets = [layout.itemAt(i) for i in range(layout.count())]
         assert widgets[0].widget() is mark
         assert widgets[1].spacerItem() is not None and widgets[1].sizeHint().width() == 12
-        assert isinstance(widgets[2].widget(), main_window_qt.QLabel)
-        assert widgets[2].widget().text() == "Samsara"
+        # 1459b: the wordmark now leads the row it shares with the version.
+        wordmark_row = widgets[2].layout()
+        assert wordmark_row is not None
+        title = wordmark_row.itemAt(0).widget()
+        assert isinstance(title, main_window_qt.QLabel)
+        assert title.text() == "Samsara"
         assert mark.width() == mark.height() == main_window_qt.HEADER_MARK_PX == 34   # 42: was 26
         header = mark.parentWidget()
         assert header.height() == main_window_qt.HEADER_H == 64                   # band height unchanged
@@ -296,13 +300,16 @@ class TestBrandHeaderAndSidebar:
         title = named[0]
         assert title.objectName() == "hubWordmark"
         layout = header.layout()
-        index = {layout.itemAt(i).widget(): i for i in range(layout.count())
-                 if layout.itemAt(i).widget() is not None}
+        # 1459b: check the position of the row containing the wordmark and version.
+        wordmark_rows = [i for i in range(layout.count())
+                         if (row := layout.itemAt(i).layout()) is not None
+                         and row.indexOf(title) >= 0]
+        assert len(wordmark_rows) == 1
         stretch = [i for i in range(layout.count())
                    if layout.itemAt(i).spacerItem() is not None
                    and layout.itemAt(i).expandingDirections() & main_window_qt.Qt.Orientation.Horizontal]
         assert stretch, "the band still has its stretch"
-        assert index[title] < min(stretch), "the word sits left of the stretch, not pushed right"
+        assert wordmark_rows[0] < min(stretch), "the word sits left of the stretch, not pushed right"
         mark = win._header_mark
         assert title.x() >= mark.x() + mark.width(), "immediately right of the live mark"
         assert title.x() < header.width() // 2, "left-aligned in the band"

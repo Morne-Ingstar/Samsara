@@ -35,11 +35,14 @@ class _InkLink(QPushButton):
 
 
 class HomeFooter(QWidget):
-    """Creed plus complete, content-sized links; no right-pushing stretch."""
+    """Creed, support links and sentence in one left-aligned group."""
 
     def __init__(self, home):
         super().__init__(home)
-        from samsara.ui.home_qt import CREED, IDENTITY_LINKS, KOFI_LINK, KOFI_URL, _label, _link, _label_css, _px
+        from samsara.ui.home_qt import (
+            CREED, IDENTITY_LINKS, KOFI_LINK, KOFI_URL, SUPPORT_LINE, _label, _link, _label_css, _px,
+        )
+        from samsara.ui.widgets.spin_word_label import SpinWordLabel
         self.setObjectName("homeFooter")
         self.setStyleSheet("background: transparent;")
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
@@ -76,31 +79,42 @@ class HomeFooter(QWidget):
             prototype.deleteLater()
             self.flow.addWidget(button)
             home._links[text] = button
+        self.support = SpinWordLabel(SUPPORT_LINE, word="spins", parent=self)
+        self.support.setStyleSheet(_label_css("note", theme.TEXT_SECONDARY, 400))
+        self.support.setWordWrap(True)
+        self.support.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         home._creed = self.creed
         home._creed_box = self
         home._tagline_row = self
         home._links_row = home._support_row = self.links
+        home._support_text = self.support
 
     def _measure(self, width):
         from samsara.ui.home_qt import _px
         self.creed.ensurePolished()
+        self.support.ensurePolished()
         for i in range(self.flow.count()):
             self.flow.itemAt(i).widget().ensurePolished()
         creed_w = QFontMetrics(self.creed.font()).horizontalAdvance(self.creed.text()) + 4
         links_w = sum(self.flow.itemAt(i).sizeHint().width() for i in range(self.flow.count())) + 8 * (self.flow.count() - 1)
-        beside = creed_w + 16 + links_w <= width
         label_w = min(width, creed_w)
         creed_h = max(_px(22), self.creed.heightForWidth(max(1, label_w)))
         link_w = min(width, links_w)
         link_h = self.flow.heightForWidth(link_w)
-        height = max(creed_h, link_h) if beside else creed_h + 8 + link_h
-        return beside, label_w, creed_h, link_w, link_h, height
+        support_metrics = QFontMetrics(self.support.font())
+        support_w = support_metrics.horizontalAdvance(self.support.text()) + 4
+        beside = links_w + 16 + support_w <= width
+        support_w = min(width, support_w)
+        support_h = max(support_metrics.horizontalAdvance("spins") + 2,
+                        self.support.heightForWidth(support_w))
+        return label_w, creed_h, link_w, link_h, support_w, support_h, beside
 
     def hasHeightForWidth(self):
         return True
 
     def heightForWidth(self, width):
-        return self._measure(max(1, width))[-1]
+        _, creed_h, _, link_h, _, support_h, beside = self._measure(max(1, width))
+        return creed_h + (max(link_h, support_h) if beside else link_h + support_h)
 
     def sizeHint(self):
         return QSize(760, self.heightForWidth(self.width() or 760))
@@ -113,8 +127,10 @@ class HomeFooter(QWidget):
         self.arrange()
 
     def arrange(self):
-        beside, cw, ch, lw, lh, height = self._measure(self.width())
-        self.creed.setGeometry(0, (height - ch) // 2 if beside else 0, cw, ch)
-        self.links.setGeometry(cw + 16 if beside else 0,
-                               (height - lh) // 2 if beside else ch + 8, lw, lh)
+        cw, ch, lw, lh, sw, sh, beside = self._measure(max(1, self.width()))
+        self.creed.setGeometry(0, 0, cw, ch)
+        row_h = max(lh, sh) if beside else lh
+        self.links.setGeometry(0, ch + (row_h - lh) // 2, lw, lh)
+        self.support.setGeometry(lw + 16 if beside else 0,
+                                 ch + (row_h - sh) // 2 if beside else ch + lh, sw, sh)
         self.flow.setGeometry(QRect(0, 0, lw, lh))

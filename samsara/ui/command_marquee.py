@@ -10,16 +10,15 @@ moving text is the wrong default for the person this app is for: someone who
 needs to read an example long enough to say it out loud cannot do that while
 it slides past. A scrolling line also has no "previous" -- miss a phrase and
 it is gone for a full cycle. Stepping puts the pace in the user's hands and
-costs nothing: the same catalog, the same filters, the same pool.
+costs nothing: the same catalog and filters. Home uses a curated pool.
 
 The file keeps its name because the module path is what other files import;
 the class is `CommandExampleStrip`. Renaming the file is a follow-up.
 
 The rules it keeps, unchanged from 89:
 
-  * Source of truth is the catalog (commands_catalog.json via
-    command_catalog.guidance_catalog), never a hand-written list. If the
-    catalog cannot be read the strip shows nothing at all.
+  * The catalog (via command_catalog.guidance_catalog) supplies and
+    validates the examples, including any caller's curated selection.
   * Only safe, universal phrases: nothing destructive, nothing needing an
     argument, no whole-utterance control word, and nothing outside the
     catalog's universal pack allow-list.
@@ -108,8 +107,8 @@ def _live(record: dict, ctx) -> bool:
 
 
 def example_phrases(records, *, ctx=None, count: int = PHRASE_COUNT,
-                    rng: Optional[random.Random] = None) -> list:
-    """`count` spoken phrases from catalog `records`, in random order.
+                    rng: Optional[random.Random] = None, curated=None) -> list:
+    """Eligible phrases from catalog records, in curated or random order.
 
     Safe only: risk in SAFE_RISKS, not a whole utterance, no required
     argument, not a demo/sample plugin or a network verb (the same
@@ -117,8 +116,7 @@ def example_phrases(records, *, ctx=None, count: int = PHRASE_COUNT,
     examples), from EXAMPLE_ALLOWED_PACKS only, and live for `ctx` (queue
     68).
 
-    Unchanged from the marquee it replaces: 111 changed how one example is
-    SHOWN, and deliberately did not widen the pool it is drawn from.
+    An explicit selection keeps its order and goes through the same filters.
     """
     rng = rng or random.Random()
     phrases = []
@@ -143,6 +141,9 @@ def example_phrases(records, *, ctx=None, count: int = PHRASE_COUNT,
             continue
         if phrase:
             phrases.append(phrase)
+    if curated is not None:
+        eligible = set(phrases)
+        return [phrase for phrase in curated if phrase in eligible][:count]
     # Sorted first, so the shuffle is the ONLY source of order and a seeded
     # rng gives the same pool every time in a test.
     phrases = sorted(set(phrases))
@@ -226,14 +227,14 @@ class CommandExampleStrip(QWidget):
     def __init__(self, records=None, parent=None, *,
                  rng: Optional[random.Random] = None, ctx=None,
                  background: Optional[str] = None, fallback_phrase: Optional[str] = None,
-                 show_control: bool = True):
+                 show_control: bool = True, curated=None):
         super().__init__(parent)
         self.setObjectName("commandExampleStrip")
         self.setAccessibleName(ACCESSIBLE_NAME)
         # S1 has one tab stop; S2 makes the clickable phrase keyboard reachable.
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._background = background or theme.BG1
-        self._phrases = example_phrases(records, ctx=ctx, rng=rng)
+        self._phrases = example_phrases(records, ctx=ctx, rng=rng, curated=curated)
         if not self._phrases and fallback_phrase:
             self._phrases = [fallback_phrase]
         self._index = 0

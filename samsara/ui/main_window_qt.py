@@ -34,12 +34,12 @@ from PySide6.QtWidgets import (
 from samsara import __version__, config_defaults
 from samsara.ui import qt_runtime, theme, window_activation, window_geometry
 from samsara.ui.tray_qt import MarkFrame, idle_brand_icon_path, paint_mark
-from samsara.ui.command_marquee import build_example_strip, example_phrases, example_text
+from samsara.ui.command_marquee import build_example_strip, example_text
 from samsara.ui.dictionary_panel_qt import DictionaryPanelQt
 from samsara.ui.history_view import HistoryView
 from samsara.ui.hub_window_fit import HubSizeGrip, scroll_page
 from samsara.ui.home_qt import (
-    MEMOS, VOICE_HELP, AvaHeaderControl, HomePage, catalog_records, glyph_icon, open_settings_tab,
+    MEMOS, VOICE_HELP, AvaHeaderControl, HomePage, glyph_icon, open_settings_tab,
     listening_badge_view, pause_hands_free, resume_hands_free, stop_capture, talk_instructions,
 )
 from samsara.ui.memos_qt import MemosPage
@@ -66,6 +66,10 @@ HISTORY_LIMIT  = 500
 HEADER_MARK_PX = 34
 HEADER_MARK_GAP = 12
 HEADER_H = 64
+# PLACEHOLDER COPY (1459): universal commands for the status bar, in display order.
+HOME_COMMAND_EXAMPLES = (
+    "what can i say", "show numbers", "scroll down", "switch window", "open settings",
+)
 NAV_ROW_H = 44
 # 839: reuse the actual Settings pill metrics; glyphs/order remain 825's.
 from samsara.ui.settings.sidebar import PILL_RADIUS as NAV_RADIUS, ICON_BOX as NAV_ICON_PX
@@ -415,7 +419,16 @@ class _MainWindow(QMainWindow):
         self._header_mark = _HeaderMark(self._app)
         hlay.addWidget(self._header_mark, alignment=Qt.AlignmentFlag.AlignVCenter)
         hlay.addSpacing(HEADER_MARK_GAP)
-        hlay.addWidget(title)
+        wordmark_row = QHBoxLayout()
+        wordmark_row.setSpacing(6)
+        wordmark_row.addWidget(title, alignment=Qt.AlignmentFlag.AlignTop)
+        version = _label(__version__, size=theme.TYPE_MIN)
+        version.setObjectName("runningVersion")
+        version.setAccessibleName("App version")
+        version.setContentsMargins(0, 4, 0, 0)
+        wordmark_row.addWidget(version, alignment=Qt.AlignmentFlag.AlignTop)
+        hlay.addLayout(wordmark_row)
+        hlay.setAlignment(wordmark_row, Qt.AlignmentFlag.AlignVCenter)
         # Ava lives here now (89), left of the listening indicator: she is
         # app-wide state, not a Home topic, and Home's single column has to
         # fit a 650 px window. One control -- avatar, name, state in a word,
@@ -462,20 +475,12 @@ class _MainWindow(QMainWindow):
         sidebar.setStyleSheet(
             f"QWidget#hubSidebar {{ background: {theme.BG0}; border-right: 1px solid {theme.BORDER}; }}")
         slay = QVBoxLayout(sidebar)
-        # 890: eight 44-DIP targets and the version must fit at 700x500.
+        # 890: eight 44-DIP targets must fit at 700x500.
         slay.setContentsMargins(NAV_SIDE_MARGIN, 4, NAV_SIDE_MARGIN, 4)
         slay.setSpacing(0)
 
         self._nav_btns = {}
         for name in NAV_ORDER:
-            if name == "Settings":
-                version = QLabel(f"v{__version__}")
-                version.setObjectName("runningVersion")
-                version.setAccessibleName("App version")
-                version.setStyleSheet(
-                    f"color: {theme.TEXT_SECONDARY}; font-size: {theme.TYPE_MIN}px; "
-                    "background: transparent; padding-left: 16px;")
-                slay.addWidget(version)
             btn = QPushButton(name)
             btn.setAccessibleName(name)
             btn.setMinimumHeight(NAV_ROW_H)
@@ -532,8 +537,7 @@ class _MainWindow(QMainWindow):
         # needs to read an example long enough to say it out loud, and a
         # marquee has no "previous". It is NOT the diagnostic hint slot on
         # Home -- that one is actionable.
-        self._example_strip = build_example_strip(self._app)
-        self._status_examples = example_phrases(catalog_records(self._app), count=10000)
+        self._example_strip = build_example_strip(self._app, curated=HOME_COMMAND_EXAMPLES)
         self._example_strip.setSizePolicy(QSizePolicy.Policy.Expanding,
                                           QSizePolicy.Policy.Preferred)
         # Keep the 44px target and behavior; offset only its painted glyph.
@@ -713,7 +717,7 @@ class _MainWindow(QMainWindow):
         strip = self._example_strip
         metrics = strip.label.fontMetrics()
         example = max((metrics.horizontalAdvance(example_text(p))
-                       for p in self._status_examples), default=0)
+                       for p in strip.phrases), default=0)
         captions = [s.layout().itemAt(0).widget() for s in segments]
         full_need = need + sum(QLabel.sizeHint(c).width() - c.sizeHint().width() for c in captions)
         # Keep the established stacked layout for enlarged status fonts (388).

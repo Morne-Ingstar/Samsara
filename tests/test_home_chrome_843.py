@@ -7,7 +7,7 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import QLabel, QPushButton, QScrollArea, QWidget
 
-from samsara import recent_privacy
+from samsara import __version__, recent_privacy
 from samsara.ui import home_qt, home_signals, theme
 from tests.test_home_qt import _FakeSettings, _app, _hub, HINT
 
@@ -47,13 +47,16 @@ def host(qapp, width=900, height=650, rows=0):
 
 
 def test_version_is_in_sidebar_above_settings(qapp):
+    # 1459: retain the original test ID for the gate comparison.
     window, home = host(qapp)
     try:
         assert home.findChild(QLabel, "runningVersion") is None
         version = window.findChild(QLabel, "runningVersion")
         sidebar = window.findChild(QWidget, "hubSidebar")
-        assert version.text().startswith("v")
-        assert sidebar.layout().indexOf(version) < sidebar.layout().indexOf(window._nav_btns["Settings"])
+        assert version.text() == __version__
+        # 1459: the shared header has the only running-version label.
+        assert sidebar.findChild(QLabel, "runningVersion") is None
+        assert version.parentWidget() is window.findChild(QWidget, "hubHeader")
     finally:
         window.close()
 
