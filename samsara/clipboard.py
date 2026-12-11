@@ -59,12 +59,12 @@ from samsara.log import get_logger
 from samsara import clipboard_preflight_worker, clipboard_snapshot
 from samsara.clipboard_snapshot import Unsaveable, UnsaveableKind
 from samsara import clipboard_recovery as recovery
-# 1166s (T84 P1): paced one-pair-per-call typing and its receipt; the names
-# are re-exported here for existing callers.
+# Re-export the original typing helpers for existing callers.
 from samsara.typed_dispatch import (  # noqa: F401
     TYPE_EVENTS_PER_CALL as _TYPE_EVENTS_PER_CALL, TYPE_MAX_PAIR_INTERVAL_S,
     TYPE_MIN_PAIR_INTERVAL_S, TYPE_SETTLE_S as _TYPE_SETTLE_S, TypedDispatch,
-    dispatch_pairs as _dispatch_pairs, unicode_pair_interval,
+    build_unicode_key_events, dispatch_characters, key_events, newline_mode,
+    unicode_pair_interval,
 )
 
 logger = get_logger(__name__)
@@ -800,6 +800,8 @@ class DeliveryOutcome(str, Enum):
     SENT = 'sent'
     UNVERIFIED = 'unverified'
     NOT_SENT = 'not_sent'
+    TYPED_NOT_ARRIVED = 'typed_not_arrived'
+    TYPED_NOT_VERIFIABLE = 'typed_not_verifiable'
 
 
 _MESSAGE_TIMEOUT_MS = 200
@@ -1285,53 +1287,25 @@ def paste_with_preservation(
 # no clipboard touch, no paste shortcut, nothing for the target to double.
 # ---------------------------------------------------------------------------
 
-def build_unicode_key_events(text: str) -> list:
-    """Return the (wVk=0, wScan=codeunit, flags) tuples for typing `text`.
-
-    Pure helper (testable without Windows): one down+up pair per UTF-16 code
-    unit, so astral characters (emoji etc.) become surrogate pairs -- exactly
-    what KEYEVENTF_UNICODE expects. Newlines become VK_RETURN presses so
-    multi-line dictation keeps its line breaks in targets that treat \n and
-    Enter differently.
-    """
-    KEYEVENTF_UNICODE = 0x0004
-    KEYEVENTF_KEYUP = 0x0002
-    VK_RETURN = 0x0D
-    events = []
-    for ch in text.replace('\r\n', '\n'):
-        if ch == '\n':
-            events.append((VK_RETURN, 0, 0))
-            events.append((VK_RETURN, 0, KEYEVENTF_KEYUP))
-            continue
-        units = ch.encode('utf-16-le')
-        for i in range(0, len(units), 2):
-            code = units[i] | (units[i + 1] << 8)
-            events.append((0, code, KEYEVENTF_UNICODE))
-            events.append((0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
-    return events
-
-
 def type_text_unicode(text: str, chunk: int = _TYPE_EVENTS_PER_CALL, *,
-                      key_interval: float = TYPE_MIN_PAIR_INTERVAL_S) -> TypedDispatch:
-    """Type `text` into the focused window via SendInput KEYEVENTF_UNICODE.
+                      key_interval: float = TYPE_MIN_PAIR_INTERVAL_S,
+                      checkpoint=None) -> TypedDispatch:
+    """Send one character per call. Keep the legacy chunk argument for callers."""
+    total = 0
+    try:
+        from samsara.typed_delivery import expected_window
 
-    One down/up pair per SendInput call, at least TYPE_MIN_PAIR_INTERVAL_S
-    apart (a larger ``key_interval`` is kept, capped at the maximum). ``chunk``
-    is accepted for old callers and ignored: no caller may batch events or
-    split a key down from its key up. The focused window/control captured at
-    entry is rechecked after the settle and before every pair. Returns a
-    TypedDispatch (bool-compatible: True only when every event was accepted).
-    Never raises.
-    """
-    try:
-        events = build_unicode_key_events(text)
-    except Exception as e:
-        _log_error("type_text_unicode got no text", e)
-        return TypedDispatch(0, 0, 'error')
-    total = len(events)
-    if sys.platform != 'win32':
-        return TypedDispatch(0, total, 'unsupported')
-    try:
+        target = _paste_target()
+        user32 = _user32
+        mode = newline_mode(user32, target) if user32 and ('\n' in text or '\r' in text) else 'literal'
+        events = list(key_events(text, mode))
+        total = sum(map(len, events))
+        if sys.platform != 'win32':
+            return TypedDispatch(0, total, 'unsupported', total_characters=len(events))
+        if (wanted := expected_window.get()) is not None and (not target or target[0] != wanted):
+            return TypedDispatch(0, total, 'target_changed', total_characters=len(events))
+        if mode == 'refuse':
+            return TypedDispatch(0, total, 'unsafe_newline', total_characters=len(events))
         import ctypes
         from ctypes import wintypes
 
@@ -1373,23 +1347,17 @@ def type_text_unicode(text: str, chunk: int = _TYPE_EVENTS_PER_CALL, *,
             return TypedDispatch(0, 0)
 
         INPUT_KEYBOARD = 1
-        arr_all = []
-        for vk, scan, flags in events:
+        def make_input(vk, scan, flags):
             inp = INPUT()
             inp.type = INPUT_KEYBOARD
             inp.union.ki = KEYBDINPUT(vk, scan, flags, 0, 0)
-            arr_all.append(inp)
+            return inp
 
-        interval = unicode_pair_interval(key_interval)
-        target = _paste_target()
-        # 30ms settle before the first pair: Chromium occasionally delivers
-        # the opening keystroke twice when injection begins mid focus
-        # transition (live artifact 2026-08-02: single-N decode typed as NN).
-        time.sleep(_TYPE_SETTLE_S)
-        return _dispatch_pairs(
-            ctypes.windll.user32.SendInput, arr_all, INPUT, ctypes.sizeof(INPUT),
-            interval=interval, target=target, target_matches=_paste_target_matches,
-            clock=time, logger=logger, log_error=_log_error)
+        characters = [[make_input(*event) for event in character] for character in events]
+        return dispatch_characters(
+            ctypes.windll.user32, characters, INPUT, ctypes.sizeof(INPUT),
+            interval=unicode_pair_interval(key_interval), target=target, target_matches=_paste_target_matches,
+            clock=time, logger=logger, log_error=_log_error, checkpoint=checkpoint)
     except Exception as e:
         _log_error("type_text_unicode failed", e)
         return TypedDispatch(0, total, 'error')

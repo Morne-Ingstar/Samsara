@@ -45,6 +45,7 @@ def delivery(fake, target, tmp_path, monkeypatch):
                         lambda *_: NS(blocked=False, confirmed_ok=True))
     monkeypatch.setattr(paste, '_editor_snapshot', lambda: None)
     monkeypatch.setattr(paste.delivery_verify, 'snapshot', lambda: None)
+    monkeypatch.setattr(paste.delivery_verify, '_value_snapshot', lambda _: None)
     monkeypatch.setattr(paste.delivery_verify, 'verified_snapshot', lambda *_: None)
     monkeypatch.setattr(paste, 'flight_foreground_process_name', lambda: 'editor.exe')
     monkeypatch.setattr(cb, '_paste_target', lambda: (42, 42, None))
@@ -139,11 +140,16 @@ def test_draft_and_streaming_keep_master_dispatch(delivery, monkeypatch, route, 
     initial = d.fake.seq
     if route == 'prepared-draft':
         guard = Mock(return_value=True)
-        assert SessionTextDelivery(d.app).inject_prepared(WORDS, guard)
+        result = SessionTextDelivery(d.app).inject_prepared(WORDS, guard)
+        # 1304r: the fake typed target has no readback, so only paste reports success.
+        assert bool(result) is not backup_fails
         assert d.app._paste_preserving_clipboard.call_args.kwargs == {
             'before_paste': guard, 'return_delivery_confirmation': True,
         }
-        d.app.add_to_history.assert_called_once_with(WORDS, is_command=False)
+        if backup_fails:
+            assert d.history.recent(1)[0]['status'] == 'recovered'
+        else:
+            d.app.add_to_history.assert_called_once_with(WORDS, is_command=False)
     else:
         phase = route.removeprefix('streaming-')
         _stream(d.app, phase)

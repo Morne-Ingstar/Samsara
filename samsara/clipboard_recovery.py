@@ -113,6 +113,8 @@ class Attempt:
     # (samsara.clipboard PRESERVE / PASTE_AND_WARN); None = PRESERVE.
     incomplete_policy: str | None = None
     unsaveable: Unsaveable | None = None
+    typed_recovery: str | None = None
+    typed_recovery_saved: bool = False
 
 
 def current_attempt():
@@ -164,7 +166,7 @@ def inject_commit(manager, text, guard, target_mode, *, inject_fn=None):
         return (inject_fn or manager._inject_fn)(text, guard)
     finally:
         _attempt.reset(token)
-        if receipt.image and receipt.mode == "normal":
+        if receipt.image and receipt.mode == "normal" and receipt.typed_recovery is None:
             manager._clipboard_choice = (draft_key(manager), manager._dictate_target_process,
                                          manager._dictate_target_hwnd, receipt.sequence, target_mode,
                                          receipt.reason)
@@ -172,6 +174,17 @@ def inject_commit(manager, text, guard, target_mode, *, inject_fn=None):
 
 def failed_commit(manager, text, foreground, hwnd):
     from samsara.session_modes import DispatchOutcome, check_focus_lock
+    receipt = manager._clipboard_attempt
+    if receipt.typed_recovery is not None:
+        manager._clipboard_choice = None
+        if receipt.typed_recovery_saved:
+            manager._dictate_pending_buffer = ""
+            manager._dictate_pending_audio = []
+            manager._parked_hold = False
+            manager._dictate_target_process = None
+            manager._dictate_target_hwnd = None
+        return DispatchOutcome(kind="dictate_commit_failed", detail={
+            "typed_recovery": receipt.typed_recovery, "pending_chars": len(manager.dictate_pending_buffer)})
     after_process, after_hwnd = manager._foreground_exe_resolver(), manager._foreground_hwnd_resolver()
     if not check_focus_lock(foreground, after_process) or after_hwnd != hwnd:
         if manager._on_focus_lock_revert:
@@ -180,7 +193,6 @@ def failed_commit(manager, text, foreground, hwnd):
             "pending_chars": len(text), "target_process": foreground, "foreground": after_process,
             "target_hwnd": hwnd, "foreground_hwnd": after_hwnd,
             "clipboard_image_removed": manager._clipboard_attempt.replaced})
-    receipt = manager._clipboard_attempt
     if receipt.image and receipt.mode == "normal":
         return DispatchOutcome(kind="dictate_clipboard_choice", detail={
             "pending_chars": len(text), "reason": receipt.reason + CHOICE_SUFFIX})
@@ -232,7 +244,8 @@ def answer(manager, text, *, allowed=True, expected=None):
         finally:
             _attempt.reset(token)
         # Typing can fail without changing the clipboard; allow another explicit reply.
-        if result.kind != "dictate_committed" and not receipt.replaced and draft_key(manager) == key:
+        if (result.kind != "dictate_committed" and not receipt.replaced
+                and receipt.typed_recovery is None and draft_key(manager) == key):
             manager._clipboard_choice = pending
         return result
 

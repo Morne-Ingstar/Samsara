@@ -65,9 +65,9 @@ class Keyboard:
     def text(self):
         """Rebuild the typed text from the recorded pairs, asserting pair shape."""
         data = b''
-        for call in self.calls:
-            assert call.count == 2
-            (t1, vk1, scan1, f1), (t2, vk2, scan2, f2) = call.events
+        events = [event for call in self.calls for event in call.events]
+        for down, up in zip(events[::2], events[1::2]):
+            (t1, vk1, scan1, f1), (t2, vk2, scan2, f2) = down, up
             assert t1 == t2 == 1  # INPUT_KEYBOARD
             assert (vk1, scan1) == (vk2, scan2)  # the up releases the same key
             assert not f1 & KEYUP and f2 & KEYUP  # down first, then up
@@ -87,6 +87,7 @@ def keyboard(monkeypatch):
     monkeypatch.setattr(cb, 'time', clock)
     monkeypatch.setattr(cb.sys, 'platform', 'win32')
     monkeypatch.setattr(ctypes.windll.user32, 'SendInput', kb)
+    monkeypatch.setattr(ctypes.windll.user32, 'GetAsyncKeyState', lambda _: 0)
     monkeypatch.setattr(cb, '_paste_target', lambda: kb.focus['value'])
     return kb
 
@@ -116,7 +117,7 @@ def test_default_zero_and_legacy_chunks_send_one_pair_per_call_at_minimum_spacin
     assert [c.count for c in keyboard.calls] == [2] * 6
     assert keyboard.text() == 'abcdef'
     assert_paced(keyboard, MIN)
-    assert MIN == 0.005
+    assert MIN == 0.007
 
 
 def test_explicit_050_interval_is_kept(keyboard):
@@ -154,13 +155,14 @@ def test_long_text_with_repeats_and_punctuation_arrives_in_exact_order(keyboard)
 
 def test_astral_character_is_two_utf16_units_sent_in_surrogate_order(keyboard):
     receipt = cb.type_text_unicode('a\U0001F600b')
-    # One astral character = two UTF-16 code units = two down/up pairs.
-    assert [c.events[0][2] for c in keyboard.calls] == [ord('a'), 0xD83D, 0xDE00, ord('b')]
+    assert [c.count for c in keyboard.calls] == [2, 4, 2]
+    assert [event[2] for event in keyboard.calls[1].events[::2]] == [0xD83D, 0xDE00]
     assert receipt.total == 8
     assert keyboard.text() == 'a\U0001F600b'
 
 
-def test_crlf_becomes_one_enter_pair(keyboard):
+def test_crlf_becomes_one_enter_pair(keyboard, monkeypatch):
+    monkeypatch.setattr(cb, 'newline_mode', lambda *_: 'enter')
     assert cb.type_text_unicode('a\r\nb')
     assert keyboard.text() == 'a\nb'
     assert len(keyboard.calls) == 3
@@ -296,13 +298,13 @@ def test_ordinary_electron_target_incomplete_snapshot_fallback_is_paced_and_unve
     result = paste.paste_preserving_clipboard(app, 'Synthetic fallback sentence.',
         return_delivery_confirmation=True, paste_with_preservation_fn=cb.paste_with_preservation,
         type_text_unicode_fn=cb.type_text_unicode, get_foreground_hwnd_fn=lambda: 101)
-    assert result == (True, False) and result.outcome == cb.DeliveryOutcome.UNVERIFIED
+    # 1304q: API acceptance without readback cannot complete fallback delivery.
+    assert result == (False, False) and result.outcome == cb.DeliveryOutcome.TYPED_NOT_VERIFIABLE
     assert result.dispatch is None
     assert seam.text() == 'Synthetic fallback sentence.'
     assert_paced(seam, MIN)
-    assert seam.diagnostics == [(True, False, None)]
-    paste.show_delivery_result(app, result[0], result.outcome)
-    app._show_outcome_chip.assert_called_once_with(paste.UNVERIFIED_DELIVERY, 'warning')
+    assert seam.diagnostics == [(False, False, 'typed_not_verifiable')]
+    app._show_outcome_chip.assert_called_once_with("Samsara couldn't confirm your words arrived.", 'warning')
     app.play_sound.assert_not_called()
     app.listening_indicator.flash_success.assert_not_called()
 
@@ -314,7 +316,7 @@ def test_allowlisted_target_fallback_keeps_050_pacing(seam, monkeypatch):
     result = paste.paste_preserving_clipboard(app, 'abc', return_delivery_confirmation=True,
         paste_with_preservation_fn=cb.paste_with_preservation,
         type_text_unicode_fn=cb.type_text_unicode, get_foreground_hwnd_fn=lambda: 101)
-    assert result == (True, False)
+    assert result == (False, False) and result.outcome == cb.DeliveryOutcome.TYPED_NOT_VERIFIABLE  # 1304q
     assert_paced(seam, .05)
 
 
@@ -355,7 +357,7 @@ def test_typed_first_partial_send_is_never_followed_by_a_whole_text_paste(seam, 
     app._record_undoable_paste.assert_not_called()
     assert app._last_delivery is None
     assert 'Synthetic partial.' not in caplog.text
-    assert 'Typing stopped after 6/36 events' in caplog.text
+    assert 'Typing stopped after 3/18 characters' in caplog.text
 
 
 def test_typed_first_partial_shows_the_unverified_warning(seam):
@@ -405,11 +407,11 @@ def test_fallback_partial_send_reports_sent_unverified_and_is_not_retried(seam, 
     result = paste.paste_preserving_clipboard(app, 'Fallback partial.', return_delivery_confirmation=True,
         paste_with_preservation_fn=cb.paste_with_preservation, type_text_unicode_fn=typed,
         get_foreground_hwnd_fn=lambda: 101)
-    assert result == (True, False) and result.outcome == cb.DeliveryOutcome.UNVERIFIED
+    assert result == (False, False) and result.outcome == cb.DeliveryOutcome.TYPED_NOT_VERIFIABLE  # 1304q
     assert result.dispatch == 'partial'
     typed.assert_called_once()
     assert len(seam.calls) == 3
-    assert seam.diagnostics == [(True, False, 'typed_partial')]
+    assert seam.diagnostics == [(False, False, 'short_count')]
     app._record_undoable_paste.assert_not_called()  # no undo without proof
 
 

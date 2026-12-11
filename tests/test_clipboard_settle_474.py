@@ -315,13 +315,12 @@ def test_last_typed_fallback_is_paced_but_never_confirmed(monkeypatch):
     typed = Mock(return_value=True)
     def central(_text, **kwargs):
         return kwargs['incomplete_snapshot_fallback']()
-    assert paste.paste_preserving_clipboard(app, 'synthetic sentence', return_delivery_confirmation=True,
+    receipt = paste.paste_preserving_clipboard(app, 'synthetic sentence', return_delivery_confirmation=True,
         paste_with_preservation_fn=central, type_text_unicode_fn=typed,
-        get_foreground_hwnd_fn=lambda: 123) == (True, False)
+        get_foreground_hwnd_fn=lambda: 123)
+    assert receipt == (False, False) and receipt.outcome == cb.DeliveryOutcome.TYPED_NOT_VERIFIABLE  # 1304q
     typed.assert_called_once_with('synthetic sentence', key_interval=.05)
-    app._show_outcome_chip.assert_not_called()  # structured caller owns feedback
-    paste.show_delivery_result(app, True, False)
-    app._show_outcome_chip.assert_called_once_with(paste.UNVERIFIED_DELIVERY, 'warning')
+    app._show_outcome_chip.assert_called_once_with("Samsara couldn't confirm your words arrived.", 'warning')
     app.adaptive_learner.record_transcription.assert_not_called()
 
 
@@ -335,7 +334,8 @@ def test_typed_last_resort_spaces_packet_downs_without_slowing_bursts(monkeypatc
         calls.append((clock.now, n))
         return n
     monkeypatch.setattr(ctypes.windll.user32, 'SendInput', send)
-    monkeypatch.setattr(cb, '_paste_target', lambda: None)  # no desktop focus read
+    monkeypatch.setattr(ctypes.windll.user32, 'GetAsyncKeyState', lambda _: 0)
+    monkeypatch.setattr(cb, '_paste_target', lambda: (101, 7, 102))
     assert cb.type_text_unicode('abc', key_interval=.05)
     assert [n for _, n in calls] == [2, 2, 2]
     assert all(b[0]-a[0] >= .05-1e-9 for a,b in zip(calls, calls[1:]))

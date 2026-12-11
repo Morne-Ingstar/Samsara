@@ -311,6 +311,8 @@ def outcome_chip(kind: str, detail: Optional[dict] = None) -> "tuple[str, str] |
         return (detail.get("reason", "Clipboard has a large image Samsara can't put back."), "warning")
     if kind == "dictate_commit_failed":
         detail = detail or {}
+        if detail.get("typed_recovery"):
+            return None  # The guarded delivery already showed its warning.
         reason = (_reason(kind, detail) if detail.get("error") or detail.get("reason")
                   else "Text wasn't inserted. Draft kept.")
         if detail.get("clipboard_reason"):

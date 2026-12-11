@@ -27,7 +27,21 @@ def session(fake, target, monkeypatch):
     monkeypatch.setattr(paste.injection_safety, 'window_integrity',
                         lambda *_: SimpleNamespace(blocked=False, confirmed_ok=True))
     foreground = ['editor.exe', 42]
-    typed = Mock(return_value=True)
+    # 1304r: successful fallback needs a readable field, independent of dispatch.
+    typed_text = []
+
+    def read_field(hwnd):
+        value = ''.join(typed_text).encode('utf-16-le')
+        return ((hwnd, 'editor', value, None, None, 1), False)
+
+    def send(text, **options):
+        if typed.return_value:
+            typed_text.append(text)
+        return typed.return_value
+
+    monkeypatch.setattr(paste.delivery_verify, 'snapshot', lambda: None)
+    monkeypatch.setattr(paste.delivery_verify, '_value_snapshot', read_field)
+    typed = Mock(return_value=True, side_effect=send)
     app = SimpleNamespace(config={'paste_min_chars': 300}, _foreground_wants_typed_injection=lambda: False,
         _record_undoable_paste=Mock(), adaptive_learner=SimpleNamespace(record_transcription=Mock()),
         _flight_foreground_process_name=lambda: 'editor.exe', _schedule_ui=lambda fn: fn())
@@ -56,7 +70,8 @@ def session(fake, target, monkeypatch):
 
 def offer(s):
     # 986: choices are now needed only when automatic safe typing fails.
-    s.typed.return_value = False
+    s.typed.return_value = cb.TypedDispatch(
+        0, len(s.manager.dictate_pending_buffer.encode('utf-16-le')), 'short_count')
     outcome = s.manager.commit_pending_dictation()
     assert outcome.kind == 'dictate_clipboard_choice'
     assert "image Samsara can't put back." in sm.outcome_chip(outcome.kind, outcome.detail)[0]

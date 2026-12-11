@@ -1,4 +1,4 @@
-"""Paste-first dictation and visible, reasoned fallback; no desktop input."""
+"""Paste-first dictation and visible fallback recovery; no desktop input."""
 import logging
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -6,12 +6,10 @@ from unittest.mock import Mock
 import pytest
 
 from samsara import clipboard as cb, clipboard_recovery as recovery, clipboard_snapshot, paste
+from samsara import dictation_history
+from samsara.history import HistoryManager
 from tests.test_clipboard_audit6 import fake, target  # noqa: F401
 from tests.test_clipboard_settle_474 import transport  # noqa: F401
-
-
-BACKUP_NOTICE = "Typing instead of pasting because the clipboard couldn't be backed up."
-READY_NOTICE = 'Typing instead of pasting because the clipboard is busy or not ready.'
 
 
 @pytest.fixture
@@ -27,6 +25,22 @@ def app(monkeypatch, fake_delivery_target):
               _flight_foreground_process_name=lambda: 'synthetic.exe',
               _record_undoable_paste=Mock(), adaptive_learner=NS(record_transcription=Mock()),
               _show_outcome_chip=Mock(), play_sound=Mock())
+
+
+@pytest.fixture
+def recovery_history(app, tmp_path):
+    history = HistoryManager(tmp_path / 'history.db')
+
+    def log_history(**fields):
+        entry = history.add(**fields)
+        dictation_history.remember_entry(app, entry, fields['display_text'])
+
+    app.history_db = history
+    app._log_history = Mock(side_effect=log_history)
+    try:
+        yield history
+    finally:
+        history.close()
 
 
 def deliver(app, text, **kwargs):
@@ -72,7 +86,7 @@ def test_short_allowlisted_delivery_keeps_1165_receipt_contract(app, transport, 
 @pytest.mark.parametrize('failure', ['backup', 'busy', 'missing_unicode', 'opener'])
 @pytest.mark.parametrize('partial', [False, True])
 def test_impossible_paste_announces_one_reason_then_types_without_retry(
-        app, transport, caplog, failure, partial):
+        app, transport, recovery_history, caplog, failure, partial):
     text = 'Synthetic long dictation. ' * 200
     if failure == 'backup':
         transport.saved.lost[0] = 'clipboard backup timed out'
@@ -82,11 +96,11 @@ def test_impossible_paste_announces_one_reason_then_types_without_retry(
         transport.native.unicode = False
     else:
         transport.native.other_opener_until = 10
-    expected = BACKUP_NOTICE if failure == 'backup' else READY_NOTICE
     reason = 'clipboard_backup_unavailable' if failure == 'backup' else 'clipboard_not_ready'
 
     def type_text(value):
-        app._show_outcome_chip.assert_called_once_with(expected, 'warning')
+        # 1304r: the route reason stays in diagnostics and the warning follows readback.
+        app._show_outcome_chip.assert_not_called()
         assert value == text
         return cb.TypedDispatch(4, len(text) * 2, 'cancelled') if partial else cb.TypedDispatch(
             len(text) * 2, len(text) * 2)
@@ -94,10 +108,12 @@ def test_impossible_paste_announces_one_reason_then_types_without_retry(
     typed = Mock(side_effect=type_text)
     with caplog.at_level(logging.INFO, logger='Samsara'):
         result = deliver(app, text, type_text_unicode_fn=typed, return_delivery_confirmation=True)
-    assert result == (True, False) and result.outcome == cb.DeliveryOutcome.UNVERIFIED
+    assert result == (False, False) and result.outcome == cb.DeliveryOutcome.TYPED_NOT_VERIFIABLE
     assert result.dispatch == ('partial' if partial else None)
     typed.assert_called_once_with(text)
-    app._show_outcome_chip.assert_called_once_with(expected, 'warning')
+    app._show_outcome_chip.assert_called_once_with(paste.TYPED_RECOVERY_WARNING, 'warning')
+    entry, = recovery_history.recent()
+    assert (entry['raw_text'], entry['status']) == (text, 'recovered')
     transport.hotkey.assert_not_called()
     if failure == 'backup':
         transport.copy.assert_not_called()
@@ -106,12 +122,13 @@ def test_impossible_paste_announces_one_reason_then_types_without_retry(
         transport.restore.assert_called_once_with(transport.saved)
     assert f'route=typed_fallback reason={reason} chars={len(text)}' in caplog.text
     assert text not in caplog.text
-    if partial:
-        app._record_undoable_paste.assert_not_called()
+    app._record_undoable_paste.assert_not_called()
+    app.adaptive_learner.record_transcription.assert_not_called()
 
 
 @pytest.mark.parametrize('caller', ['clipboard_only', 'no_feedback', 'silent'])
-def test_clipboard_safety_fallback_keeps_existing_caller_contract(app, transport, caller, monkeypatch):
+def test_clipboard_safety_fallback_keeps_existing_caller_contract(
+        app, transport, recovery_history, caller, monkeypatch):
     transport.saved.lost[0] = 'clipboard backup timed out'
     if caller == 'clipboard_only':
         # 1304i: the opt-in agent timeout uses the preflight reader.
@@ -120,15 +137,23 @@ def test_clipboard_safety_fallback_keeps_existing_caller_contract(app, transport
         {'feedback': 'silent'} if caller == 'silent' else {})
     if caller == 'no_feedback':
         app._show_outcome_chip = None
+    text = 'Synthetic words. ' * 30
     typed = Mock(return_value=True)
-    result = deliver(app, 'Synthetic words. ' * 30, type_text_unicode_fn=typed,
+    result = deliver(app, text, type_text_unicode_fn=typed,
                      return_delivery_confirmation=True, **kwargs)
+    assert result == (False, False)
     if caller == 'clipboard_only':
-        assert result == (False, False)
         typed.assert_not_called()
     else:
-        assert result == (True, False)
-        typed.assert_called_once()
+        # 1304r: the tuple shape is stable even when an unreadable send fails.
+        assert result.outcome == cb.DeliveryOutcome.TYPED_NOT_VERIFIABLE
+        typed.assert_called_once_with(text)
+    if caller == 'no_feedback':
+        entry, = recovery_history.recent()
+        assert (entry['raw_text'], entry['status']) == (text, 'recovered')
+    else:
+        assert not recovery_history.recent()
+        app._show_outcome_chip.assert_not_called()
     transport.copy.assert_not_called()
     transport.hotkey.assert_not_called()
 
@@ -180,7 +205,7 @@ def test_explicit_type_it_keeps_clipboard_and_records_reason(app, transport, cap
 @pytest.mark.parametrize('display', ['Full', 'Compact'])
 @pytest.mark.parametrize('failure', ['backup', 'not_ready'])
 def test_fallback_notice_reaches_both_displays_before_typing(
-        qapp, app, transport, monkeypatch, display, failure):
+        qapp, app, transport, recovery_history, monkeypatch, display, failure):
     import os
     from pathlib import Path
     from PySide6.QtGui import QColor, QImage, QPainter
@@ -215,14 +240,17 @@ def test_fallback_notice_reaches_both_displays_before_typing(
         shown.append((label, kind))
         schedule_feedback(app, label, kind, 4000)
     app._show_outcome_chip = show
-    expected = BACKUP_NOTICE if failure == 'backup' else READY_NOTICE
+    expected = paste.TYPED_RECOVERY_WARNING
     if failure == 'backup':
         transport.saved.lost[0] = 'clipboard backup timed out'
     else:
         transport.native.busy_until = 10
 
     def type_text(text):
-        assert shown == [(expected, 'warning')]
+        assert not shown  # 1304r: display one recovery warning after the attempt.
+        return cb.TypedDispatch(len(text) * 2, len(text) * 2)
+
+    def assert_warning_visible():
         if controller:
             while pending:
                 pending.pop(0)()
@@ -245,12 +273,14 @@ def test_fallback_notice_reaches_both_displays_before_typing(
             painter.drawImage(width + 36, 52, after)
             painter.end()
             assert comparison.save(str(Path(output) / f'{display.lower()}_{failure}_BEFORE_left_AFTER_right.png'))
-        return cb.TypedDispatch(len(text) * 2, len(text) * 2)
 
     try:
-        assert deliver(app, 'Synthetic fallback. ' * 30, type_text_unicode_fn=type_text,
-                       return_delivery_confirmation=True) == (True, False)
+        result = deliver(app, 'Synthetic fallback. ' * 30, type_text_unicode_fn=type_text,
+                         return_delivery_confirmation=True)
+        assert result == (False, False)
+        assert result.outcome == cb.DeliveryOutcome.TYPED_NOT_VERIFIABLE
         assert shown == [(expected, 'warning')]
+        assert_warning_visible()
         app.play_sound.assert_not_called()
     finally:
         (controller or indicator).close()

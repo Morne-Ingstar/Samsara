@@ -17,10 +17,13 @@ def native(monkeypatch):
     calls = []
 
     def send(count, inputs, size):
-        calls.append((threading.get_ident(), inputs[0].union.ki.wScan))
+        calls.extend((threading.get_ident(), inputs[i].union.ki.wScan)
+                     for i in range(0, count, 2))
         return count
 
     monkeypatch.setattr(ctypes.windll.user32, 'SendInput', send)
+    monkeypatch.setattr(ctypes.windll.user32, 'GetAsyncKeyState', lambda _: 0)
+    monkeypatch.setattr(cb, 'newline_mode', lambda *_: 'enter')
     monkeypatch.setattr(cb, '_paste_target', lambda: (101, 7, 102))
     monkeypatch.setattr(cb, '_paste_target_matches', lambda target: True)
     return calls
@@ -111,7 +114,15 @@ def test_capture_and_stop_cancel_between_pairs_without_retry(app, native, monkey
     else:
         app._cancel_recording_impl = app._restore_audio = app._close_hold_capture_duck = Mock()
         stop = lambda: DictationApp.cancel_recording(app)
-    QTimer.singleShot(90, stop)
+    capture = ctypes.windll.user32.SendInput
+
+    def send(count, inputs, size):
+        accepted = capture(count, inputs, size)
+        if len(native) == 1:
+            app._schedule_ui(stop)
+        return accepted
+
+    monkeypatch.setattr(ctypes.windll.user32, 'SendInput', send)
     result = app._paste_preserving_clipboard('x' * 300, return_delivery_confirmation=True)
     assert result == (True, False) and result.dispatch == 'partial'
     assert result.outcome == cb.DeliveryOutcome.UNVERIFIED
@@ -126,7 +137,7 @@ def test_cancel_before_first_pair_never_falls_back_to_a_paste(app, native, monke
         typed_delivery.cancel(app)
         return None
 
-    monkeypatch.setattr(paste, '_editor_snapshot', snapshot)
+    monkeypatch.setattr(paste.delivery_verify, 'snapshot', snapshot)
     result = app._paste_preserving_clipboard('abc', return_delivery_confirmation=True)
     assert result == (False, False)
     assert native == []
@@ -146,7 +157,7 @@ def test_incomplete_clipboard_fallback_can_be_cancelled(app, native, monkeypatch
     monkeypatch.setattr(paste, 'flight_foreground_process_name', lambda: 'synthetic.exe')
     QTimer.singleShot(100, lambda: typed_delivery.cancel(app))
     result = app._paste_preserving_clipboard('x' * 300, return_delivery_confirmation=True)
-    assert result == (True, False) and result.dispatch == 'partial'
+    assert result == (False, False) and result.dispatch == 'partial'  # 1304q: stop is never success.
     assert 0 < len(native) < 300
     assert called == ['fallback']
     app._record_undoable_paste.assert_not_called()

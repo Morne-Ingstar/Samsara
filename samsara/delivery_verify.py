@@ -7,7 +7,9 @@ confirm delivery, but cannot authorize global Backspace or Ctrl+Z.
 from __future__ import annotations
 
 import ctypes
+from dataclasses import dataclass
 import logging
+from os.path import commonprefix
 
 from samsara import injection_safety
 
@@ -72,40 +74,50 @@ def _native_snapshot():
     return window, control, payload, start.value, end.value, tick
 
 
-def _uia_snapshot():
+def _uia_snapshot(*, value_hwnd=None):
     from samsara.uia import get_service
     service = get_service()
     def read():
         window, focus, tick = _focus()
-        if not injection_safety.window_integrity(window).confirmed_ok:
+        if ((value_hwnd is not None and window != value_hwnd)
+                or not injection_safety.window_integrity(window).confirmed_ok):
             return None
         backend = service._get_backend()
         ctrl = backend.focused()
         if (ctrl is None or ctrl.IsPassword or not ctrl.element.CurrentHasKeyboardFocus):
             return None
-        pattern = ctrl.pattern('text')
-        if pattern is None:
-            return None  # ValuePattern alone cannot prove a caret position.
-        ranges = pattern.GetSelection()
-        if not ranges or ranges.Length != 1:
+        if value_hwnd is not None:
+            pattern = ctrl.pattern('value')
+            if pattern is None:
+                return None
+            text = pattern.CurrentValue
+            start = end = None
+        else:
+            pattern = ctrl.pattern('text')
+            if pattern is None:
+                return None
+            ranges = pattern.GetSelection()
+            if not ranges or ranges.Length != 1:
+                return None
+            selection = ranges.GetElement(0)
+            document = pattern.DocumentRange
+            text = document.GetText(MAX_UNITS + 1)
+            prefix = document.Clone()
+            prefix.MoveEndpointByRange(1, selection, 0)  # End -> selection Start
+            start = len(prefix.GetText(MAX_UNITS + 1).encode('utf-16-le')) // 2
+            prefix.MoveEndpointByRange(1, selection, 1)
+            end = len(prefix.GetText(MAX_UNITS + 1).encode('utf-16-le')) // 2
+        payload = text.encode('utf-16-le')
+        units = len(payload) // 2
+        if units > MAX_UNITS or (start is not None and not 0 <= start <= end <= units):
             return None
-        selection = ranges.GetElement(0)
-        document = pattern.DocumentRange
-        text = document.GetText(MAX_UNITS + 1)
-        if len(text.encode('utf-16-le')) // 2 > MAX_UNITS:
-            return None
-        prefix = document.Clone()
-        prefix.MoveEndpointByRange(1, selection, 0)  # End -> selection Start
-        start = len(prefix.GetText(MAX_UNITS + 1).encode('utf-16-le')) // 2
-        prefix.MoveEndpointByRange(1, selection, 1)
-        end = len(prefix.GetText(MAX_UNITS + 1).encode('utf-16-le')) // 2
         identity = tuple(ctrl.element.GetRuntimeId())
         current = backend.focused()
         if (not identity or current is None or tuple(current.element.GetRuntimeId()) != identity
                 or not current.element.CurrentHasKeyboardFocus
                 or _focus() != (window, focus, tick)):
             return None
-        return window, identity, text.encode('utf-16-le'), start, end, tick
+        return window, identity, payload, start, end, tick
     return service._call(read)
 
 
@@ -146,6 +158,102 @@ def verify(before, text, target_hwnd):
         return False, None
     unit = ReadbackUnit(before[0], after[0], text) if after[1] else None
     return True, unit
+
+
+def _value_snapshot(hwnd):
+    if hwnd:
+        try:
+            state = _uia_snapshot(value_hwnd=hwnd)
+            if state is not None:
+                return state, False
+        except Exception:
+            pass
+    return None
+
+
+def typed_snapshot(hwnd, *, prefer_value=False):
+    """Keep native edit proof, and use a browser field's value for typed fallback."""
+    state = snapshot()
+    if state is not None and (state[1] or not prefer_value):
+        return state
+    # Browser TextPattern ranges can expose different boundaries than the
+    # logical value of a multiline editor. Keep the same pattern on both reads.
+    return _value_snapshot(hwnd) or state
+
+
+@dataclass(frozen=True)
+class TypedReadback:
+    status: str
+    exact: tuple | None = None
+    mismatch_at: int | None = None
+    characters: int | None = None
+
+
+_PUNCTUATION = str.maketrans({
+    '‘': "'", '’': "'", '“': '"', '”': '"', '‐': '-', '‑': '-', '–': '-', '—': '-',
+})
+_CLOSERS = {'(': ')', '[': ']', '{': '}'}
+
+
+def _normal(text):
+    return text.replace('\r\n', '\n').replace('\r', '\n').translate(_PUNCTUATION)
+
+
+def _auto_closers(text):
+    pending = []
+    for char in text:
+        if char in _CLOSERS:
+            pending.append(_CLOSERS[char])
+        elif pending and char == pending[-1]:
+            pending.pop()
+    return ''.join(reversed(pending))
+
+
+def typed_readback(before, text, hwnd):
+    """Compare one settled sample with the original field and expected insertion."""
+    unverified = TypedReadback('not verifiable')
+    if before is None or not hwnd or before[0][0] != hwnd:
+        return unverified
+    initial, native = before
+    value_only = initial[3] is None
+    after = _value_snapshot(hwnd) if value_only else snapshot()
+    if after is None or after[1] != native or after[0][:2] != initial[:2]:
+        return unverified
+    final = after[0]
+    wanted = _normal(text)
+    try:
+        if not value_only and _matches(initial, final, text):
+            return TypedReadback('arrived', exact=after, characters=len(wanted))
+        if value_only:
+            old, new = (_normal(state[2].decode('utf-16-le')) for state in (initial, final))
+            prefix = len(commonprefix((old, new)))
+            suffix = len(commonprefix((old[::-1], new[::-1])))
+            # With no caret, prove an insertion only if both original sides survive.
+            if (len(new) - len(old) == len(wanted)
+                    and new.find(wanted, len(old) - suffix, prefix + len(wanted)) >= 0):
+                return TypedReadback('arrived', characters=len(wanted))
+            # A pure insertion may occur anywhere when ValuePattern has no caret.
+            added = len(new) - len(old)
+            if added < 0 or prefix + suffix < len(old):
+                return unverified
+            actual = new[prefix:prefix + added]
+        else:
+            left = _normal(initial[2][:initial[3] * 2].decode('utf-16-le'))
+            right = _normal(initial[2][initial[4] * 2:].decode('utf-16-le'))
+            new = _normal(final[2].decode('utf-16-le'))
+            if final[2] == initial[2] and final[3:5] == initial[3:5]:
+                actual = ''  # Includes an untouched selection.
+            elif len(new) >= len(left) + len(right) and new.startswith(left) and new.endswith(right):
+                actual = new[len(left):len(new) - len(right)]
+            else:
+                return unverified
+            if actual == wanted or (final[3] == final[4] and actual == wanted + _auto_closers(wanted)
+                                    and _normal(final[2][:final[3] * 2].decode('utf-16-le')) == left + wanted):
+                return TypedReadback('arrived', characters=len(wanted))
+    except UnicodeError:
+        return unverified
+    return TypedReadback('mismatch', mismatch_at=len(commonprefix((wanted, actual))) + 1,
+                         characters=len(actual))
 
 
 class ReadbackUnit:

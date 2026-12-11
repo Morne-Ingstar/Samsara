@@ -100,15 +100,26 @@ def test_failed_central_paste_does_not_record_success(monkeypatch):
 
 def test_incomplete_clipboard_snapshot_uses_typed_delivery_only_for_typed_targets(monkeypatch):
     app = _app()
+    app.config["paste_min_chars"] = 1  # Reach clipboard fallback even on a typed target.
     app._foreground_wants_typed_injection = lambda: True
     monkeypatch.setattr(dictation, "_get_foreground_hwnd", lambda: 4242)
-    monkeypatch.setattr(dictation, "type_text_unicode", lambda text: text == "retained text")
+    from samsara import delivery_verify, paste
+    monkeypatch.setattr(delivery_verify, 'typed_snapshot', lambda *_args, **_kwargs: None)
+    typed = Mock(return_value=True)
+    monkeypatch.setattr(dictation, "type_text_unicode", typed)
 
     def _central(*_args, incomplete_snapshot_fallback=None, **_kwargs):
         assert incomplete_snapshot_fallback is not None
         return incomplete_snapshot_fallback()
 
-    monkeypatch.setattr(dictation, "paste_with_preservation", _central)
+    central = Mock(side_effect=_central)
+    monkeypatch.setattr(dictation, "paste_with_preservation", central)
 
-    assert app._paste_preserving_clipboard("retained text") is True
-    app._record_undoable_paste.assert_called_once_with("retained text", target_hwnd=4242)
+    receipt = app._paste_preserving_clipboard(
+        "retained text", return_delivery_confirmation=True,
+    )
+    assert receipt == (False, False) and receipt.outcome == paste.DeliveryOutcome.TYPED_NOT_VERIFIABLE
+    central.assert_called_once()
+    typed.assert_called_once_with("retained text", key_interval=0.05)
+    app._record_undoable_paste.assert_not_called()
+    app.adaptive_learner.record_transcription.assert_not_called()

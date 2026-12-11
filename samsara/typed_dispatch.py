@@ -1,28 +1,32 @@
-"""Paced SendInput dispatch for clipboard.type_text_unicode (1166s, T84 P1).
+"""Paced Windows input with one SendInput call per Unicode character."""
 
-Every SendInput call carries exactly one complete key down/up pair -- one
-UTF-16 code unit, or one Enter press -- and calls are never closer together
-than TYPE_MIN_PAIR_INTERVAL_S. An astral character (emoji etc.) is TWO UTF-16
-units, so it takes two calls in surrogate order. The spacing is a bounded
-default to test against real targets, not proof that any particular editor
-accepts every event.
+import time
 
-clipboard.py keeps the INPUT structures (and their x64/x86 ABI check), the
-focus capture and the settle; this module holds the receipt, the pacing rule
-and the per-pair loop. The loop takes its clock, focus check, logger and error
-reporter from the caller, so clipboard.py's names stay the ones that are used.
-"""
-
-TYPE_MIN_PAIR_INTERVAL_S = 0.005
-# A larger explicit request (the .05 typed-target pacing) is kept; an
-# infinite or absurd one is capped so it can never hang delivery.
+TYPE_MIN_PAIR_INTERVAL_S = 0.007
 TYPE_MAX_PAIR_INTERVAL_S = 0.25
-TYPE_EVENTS_PER_CALL = 2
+TYPE_EVENTS_PER_CALL = 2  # Legacy chunk default, retained for callers.
 TYPE_SETTLE_S = 0.03
+# Leave time for the renderer to publish the editor value to accessibility.
+TYPE_READBACK_SETTLE_S = 0.15
+READBACK_CHECKPOINT = 20
+MODIFIER_WAIT_S = 0.4
+MODIFIERS = (0x10, 0x11, 0x12, 0x5B, 0x5C)  # Shift, Ctrl, Alt, both Win keys
+VK_ESCAPE = 0x1B
+VK_SHIFT = 0x10
+VK_RETURN = 0x0D
+KEYUP = 0x0002
+UNICODE = 0x0004
+CHAT_PROCESSES = frozenset({
+    'claude.exe', 'chatgpt.exe', 'discord.exe', 'slack.exe', 'teams.exe', 'ms-teams.exe',
+})
+TERMINAL_PROCESSES = frozenset({
+    'windowsterminal.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe',
+    'conhost.exe', 'warp.exe', 'wezterm-gui.exe', 'alacritty.exe', 'mintty.exe',
+})
 
 
 def unicode_pair_interval(key_interval) -> float:
-    """Validated spacing between SendInput calls (seconds), never below the minimum."""
+    """Validate the caller's requested spacing between characters (seconds)."""
     try:
         value = float(key_interval)
     except (TypeError, ValueError, OverflowError):
@@ -32,21 +36,63 @@ def unicode_pair_interval(key_interval) -> float:
     return min(max(value, TYPE_MIN_PAIR_INTERVAL_S), TYPE_MAX_PAIR_INTERVAL_S)
 
 
+def newline_mode(user32, target):
+    """Limit physical Enter to known editors and use Shift+Enter for chat."""
+    import ctypes
+
+    def class_name(hwnd):
+        buf = ctypes.create_unicode_buffer(256)
+        return buf.value.lower() if hwnd and user32.GetClassNameW(hwnd, buf, len(buf)) else ''
+
+    if not target or not target[0]:
+        return 'literal'
+    window, _, control = target
+    top_class, control_class = class_name(window), class_name(control)
+    from samsara.paste import foreground_process_name
+    process = foreground_process_name(window)
+    if process in TERMINAL_PROCESSES or top_class in ('consolewindowclass', 'cascadia_hosting_window_class'):
+        return 'refuse'  # Terminal emulators can translate Shift+Enter to a command submit.
+    if ((top_class == 'notepad++' and control_class == 'scintilla')
+            or (top_class == 'opusapp' and control_class == '_wwg')
+            or (top_class == 'notepad' and control_class in ('edit', 'richeditd2dpt'))):
+        return 'enter'
+    if process in CHAT_PROCESSES or top_class.startswith('chrome_widgetwin'):
+        return 'shift_enter'
+    return 'literal'
+
+
+def key_events(text, newline):
+    """Yield a full key chord or a complete UTF-16 sequence for each scalar."""
+    for char in text.replace('\r\n', '\n').replace('\r', '\n'):
+        if char == '\n' and newline in ('enter', 'shift_enter'):
+            enter = [(VK_RETURN, 0, 0), (VK_RETURN, 0, KEYUP)]
+            yield ([(VK_SHIFT, 0, 0), *enter, (VK_SHIFT, 0, KEYUP)]
+                   if newline == 'shift_enter' else enter)
+        else:
+            units = char.encode('utf-16-le')
+            events = []
+            for index in range(0, len(units), 2):
+                scan = units[index] | (units[index + 1] << 8)
+                events.extend(((0, scan, UNICODE), (0, scan, UNICODE | KEYUP)))
+            yield events
+
+
+def build_unicode_key_events(text):
+    """Legacy flat event list for callers without a captured target."""
+    return [event for character in key_events(text, 'enter') for event in character]
+
+
 class TypedDispatch:
-    """Receipt for one type_text_unicode call; truthy only when complete.
+    """Windows input acceptance and complete-character counts, without readback."""
 
-    ``accepted``/``total`` count INPUT events (two per UTF-16 unit or Enter).
-    Acceptance means Windows inserted the events into the input stream; it is
-    dispatch, never proof that the target inserted the text. ``state``:
-    'complete' - every event accepted; 'none' - definitely nothing injected;
-    'partial' - a prefix was accepted, or a call failed with an unknown result.
-    A partial dispatch must not be followed by a whole-text paste or retype.
-    """
-    __slots__ = ('accepted', 'total', 'reason', 'unknown')
+    __slots__ = ('accepted', 'total', 'reason', 'unknown', 'characters', 'total_characters')
 
-    def __init__(self, accepted, total, reason=None, unknown=False):
+    def __init__(self, accepted, total, reason=None, unknown=False, *,
+                 characters=None, total_characters=None):
         self.accepted, self.total = accepted, total
         self.reason, self.unknown = reason, unknown
+        self.characters = accepted // 2 if characters is None else characters
+        self.total_characters = total // 2 if total_characters is None else total_characters
 
     @property
     def state(self):
@@ -62,73 +108,96 @@ class TypedDispatch:
                 f'total={self.total}, reason={self.reason!r})')
 
 
-def _wait_until(clock, deadline, cancelled):
-    # A few bounded sleeps: time.sleep may return early on some timers.
-    for _ in range(4):
-        remaining = deadline - clock.monotonic()
+def _wait_until(clock, now, deadline, cancelled, escape_pressed):
+    while not cancelled.is_set():
+        if escape_pressed():
+            cancelled.set()
+            return
+        remaining = deadline - now()
         if remaining <= 0:
             return
-        # Real waits wake immediately on Stop; synthetic clocks keep the
-        # original deterministic pacing contract used by the native tests.
-        import time
-        if clock is time:
-            if cancelled.wait(remaining):
-                return
-        else:
-            clock.sleep(remaining)
+        # Python's Windows sleep uses a high-resolution timer. Poll in short
+        # slices so Escape and Stop also interrupt slower configured intervals.
+        clock.sleep(min(remaining, TYPE_MIN_PAIR_INTERVAL_S) if clock is time else remaining)
 
 
-def dispatch_pairs(send, inputs, input_type, size, *, interval, target,
-                   target_matches, clock, logger, log_error):
+def dispatch_characters(user32, characters, input_type, size, *, interval, target,
+                        target_matches, clock, logger, log_error, checkpoint=None):
     from samsara.typed_delivery import run_paced
-    receipt = run_paced(lambda cancelled: _dispatch_pairs(
-        send, inputs, input_type, size, interval=interval, target=target,
-        target_matches=target_matches, clock=clock, logger=logger,
-        log_error=log_error, cancelled=cancelled))
-    return receipt if receipt is not None else TypedDispatch(0, len(inputs), 'cancelled', unknown=True)
 
-
-def _dispatch_pairs(send, inputs, input_type, size, *, interval, target,
-                    target_matches, clock, logger, log_error, cancelled):
-    """Send ``inputs`` one down/up pair per call; return a TypedDispatch.
-
-    ``send`` is user32.SendInput. Before every pair the focus captured by the
-    caller (``target``) is rechecked; a change stops the loop. A short count
-    stops it too, and a raising call is reported as an unknown (possibly
-    partial) dispatch, never as nothing sent. Never raises, never retries.
-    """
-    total = len(inputs)
-    accepted = 0
+    total = sum(map(len, characters))
+    accepted = sent_characters = 0
     in_flight = False
-    last = None
-    try:
-        for start in range(0, total, TYPE_EVENTS_PER_CALL):
-            if cancelled.is_set():
-                return TypedDispatch(accepted, total, 'cancelled')
+
+    def receipt(reason=None, *, unknown=False):
+        if reason is not None:
+            logger.warning('[TYPE] Typing stopped after %d/%d characters (%s)',
+                           sent_characters, len(characters), reason)
+        return TypedDispatch(accepted, total, reason, unknown=unknown,
+                             characters=sent_characters, total_characters=len(characters))
+
+    def operation(cancelled):
+        nonlocal accepted, sent_characters, in_flight
+        key_state = user32.GetAsyncKeyState
+        now = getattr(clock, 'perf_counter', clock.monotonic)
+
+        def escape_pressed():
+            return bool(key_state(VK_ESCAPE) & 0x8000)
+
+        def abort():
+            if cancelled.is_set() or escape_pressed():
+                return 'cancelled'
+            if not target or not target[0] or not target_matches(target):
+                return 'target_changed'
+            return None
+
+        # A short initial settle avoids dispatch during a focus transition.
+        _wait_until(clock, now, now() + TYPE_SETTLE_S, cancelled, escape_pressed)
+        deadline = now() + MODIFIER_WAIT_S
+        last = None
+        for character in characters:
             if last is not None:
-                _wait_until(clock, last + interval, cancelled)
-            if cancelled.is_set():
-                return TypedDispatch(accepted, total, 'cancelled')
-            # The send boundary: the window/control that had focus at entry.
-            if not target_matches(target):
-                logger.warning(
-                    "[TYPE] Focus changed after %d/%d events; typed injection stopped",
-                    accepted, total,
-                )
-                return TypedDispatch(accepted, total, 'target_changed')
-            pair = inputs[start:start + TYPE_EVENTS_PER_CALL]
-            last = clock.monotonic()
+                _wait_until(clock, now, last + interval, cancelled, escape_pressed)
+            if reason := abort():
+                return receipt(reason)
+            if last is None:
+                while any(key_state(key) & 0x8000 for key in MODIFIERS):
+                    current = now()
+                    if current >= deadline:
+                        return receipt('modifiers_held')
+                    _wait_until(clock, now, min(deadline, current + TYPE_MIN_PAIR_INTERVAL_S),
+                                cancelled, escape_pressed)
+                    if reason := abort():
+                        return receipt(reason)
+            # A newly pressed modifier can turn even a safe newline into a shortcut.
+            elif any(key_state(key) & 0x8000 for key in MODIFIERS):
+                return receipt('modifiers_held')
+            if reason := abort():
+                return receipt(reason)
             in_flight = True
-            sent = send(len(pair), (input_type * len(pair))(*pair), size)
-            accepted += max(0, min(int(sent), len(pair)))
+            count = user32.SendInput(len(character), (input_type * len(character))(*character), size)
+            last = now()
+            accepted += max(0, min(int(count), len(character)))
             in_flight = False
-            if sent != len(pair):
-                logger.warning(
-                    "[TYPE] SendInput accepted %d/%d events; typed injection stopped",
-                    accepted, total,
-                )
-                return TypedDispatch(accepted, total, 'short_count')
-        return TypedDispatch(accepted, total)
-    except Exception as e:
-        log_error("type_text_unicode failed", e)
-        return TypedDispatch(accepted, total, 'error', unknown=in_flight)
+            if count != len(character):
+                # A short Shift+Enter chord may leave the injected Shift down.
+                first = character[0].union.ki
+                if count > 0 and first.wVk == VK_SHIFT:
+                    user32.SendInput(1, (input_type * 1)(character[-1]), size)
+                return receipt('short_count')
+            sent_characters += 1
+            if checkpoint is not None and sent_characters == READBACK_CHECKPOINT < len(characters):
+                _wait_until(clock, now, last + TYPE_READBACK_SETTLE_S, cancelled, escape_pressed)
+                if reason := abort():
+                    return receipt(reason)
+                if checkpoint():
+                    return receipt('readback_short')
+        _wait_until(clock, now, now() + TYPE_READBACK_SETTLE_S, cancelled, escape_pressed)
+        return receipt('cancelled') if cancelled.is_set() else receipt()
+
+    try:
+        result = run_paced(operation)
+        return result if result is not None else receipt('cancelled', unknown=True)
+    except Exception as exc:
+        log_error('type_text_unicode failed', exc)
+        return receipt('error', unknown=in_flight)

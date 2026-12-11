@@ -307,6 +307,8 @@ def test_native_failure_disarms_without_retry(editor):
 
 @pytest.mark.parametrize('typed', [False, True])
 def test_real_delivery_seam_records_a_verified_unit(editor, monkeypatch, typed):
+    if typed:
+        monkeypatch.setattr(paste.delivery_verify, '_native_snapshot', editor.snapshot)
     monkeypatch.setattr(paste.injection_safety, 'window_integrity',
                         lambda *a: SimpleNamespace(blocked=False, confirmed_ok=True))
     monkeypatch.setattr(paste, 'flight_foreground_process_name', lambda: 'notepad.exe')

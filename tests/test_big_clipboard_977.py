@@ -17,7 +17,10 @@ def commit(s):
     text = s.manager.dictate_pending_buffer
     result = s.manager.commit_pending_dictation()
     assert result.kind == 'dictate_committed'
-    s.typed.assert_called_once_with(text)
+    # 1304r: the sender can check the synthetic editor before completing.
+    s.typed.assert_called_once()
+    assert s.typed.call_args.args == (text,)
+    assert callable(s.typed.call_args.kwargs['checkpoint'])
     assert not s.manager.dictate_pending_buffer
     assert s.fake.formats == original and s.fake.empties == 0
     assert s.target.pasted == []
@@ -323,7 +326,11 @@ def test_refusal_keeps_exact_draft_without_opening_choices(session):
     result = s.manager.commit_pending_dictation()
     assert result.kind == 'dictate_commit_failed'
     assert s.manager.dictate_pending_buffer == exact
-    s.typed.assert_called_once_with(exact)
+    # 1304s: a readable editor supplies a checkpoint even if the sender refuses.
+    s.typed.assert_called_once()
+    assert s.typed.call_args.args == (exact,)
+    assert set(s.typed.call_args.kwargs) == {'checkpoint'}
+    assert callable(s.typed.call_args.kwargs['checkpoint'])
     assert not s.target.pasted and not s.fake.empties
     assert recovery.answer(s.manager, 'paste anyway') is None
 

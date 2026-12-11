@@ -301,6 +301,9 @@ def request(app, text='try again', *, expected=None):
                 if callable(history):
                     history(raw_text=text, display_text=text, mode='streaming', status='recovered', entry_type='dictation')
                 receipt = app._paste_preserving_clipboard(text, return_delivery_confirmation=True)
+                from samsara.paste import TYPED_RECOVERY_OUTCOMES
+                if getattr(receipt, 'outcome', None) in TYPED_RECOVERY_OUTCOMES:
+                    return
                 sent, confirmed = receipt if isinstance(receipt, tuple) else (bool(receipt), bool(receipt))
                 if not sent:
                     failed(slot.ranges)

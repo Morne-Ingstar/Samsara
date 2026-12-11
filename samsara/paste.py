@@ -12,12 +12,12 @@ import time
 from samsara.log import describe_text, safe_exception
 from samsara import flight_recorder, injection_safety
 from samsara import clipboard_recovery as recovery
-from samsara import delivery_verify
+from samsara import delivery_verify, typed_delivery
+from samsara.typed_dispatch import TERMINAL_PROCESSES as _UNDO_TERMINAL_PROCESSES
 from samsara.clipboard import (
     PASTE_AND_WARN,
     PRESERVE,
     DeliveryOutcome,
-    TypedDispatch,
     Unsaveable,
     paste_with_preservation,
     type_text_unicode,
@@ -32,6 +32,10 @@ logger = logging.getLogger("Samsara")
 _UNDO_TARGET_UNSET = object()
 _WAKE_PRIMER_DELAY = 0.12
 UNVERIFIED_DELIVERY = "Sent, but not confirmed. Your words are in History."
+# PLACEHOLDER COPY (1304r)
+TYPED_RECOVERY_WARNING = "Samsara couldn't confirm your words arrived. They're saved in History."
+TYPED_UNCONFIRMED_WARNING = "Samsara couldn't confirm your words arrived."
+TYPED_RECOVERY_OUTCOMES = (DeliveryOutcome.TYPED_NOT_ARRIVED, DeliveryOutcome.TYPED_NOT_VERIFIABLE)
 # PLACEHOLDER COPY (986)
 FAILED_DELIVERY = "Text wasn't inserted. Copy your words from History."
 CLIPBOARD_FAILED_DELIVERY = "Clipboard backup failed. Copy your words from History."
@@ -163,12 +167,12 @@ class DictationUnit:
         return True
 
 
-def foreground_process_name() -> str:
+def foreground_process_name(hwnd=None) -> str:
     """Return the lowercase image name of the focused window's process."""
     try:
         import psutil
 
-        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        hwnd = ctypes.windll.user32.GetForegroundWindow() if hwnd is None else hwnd
         if not hwnd:
             return ""
         pid = ctypes.c_ulong()
@@ -209,9 +213,8 @@ def flight_foreground_process_name() -> str | None:
 class DeliveryResult(tuple):
     """Two legacy booleans plus the three-way delivery outcome.
 
-    ``dispatch`` is 'partial' when typing stopped after Windows accepted only
-    part of the text (1166s): sent stays True so no client retries or pastes
-    the whole sentence over the inserted prefix; confirmed stays False.
+    ``dispatch`` is 'partial' when typing stopped after Windows may have
+    accepted a prefix. Clipboard fallback reports success only after readback.
     """
     dispatch = None
 
@@ -280,14 +283,23 @@ def paste_preserving_clipboard(
     # this guard makes every other lane fail honestly instead of "pasting".
     def _result(sent, confirmed, outcome=DeliveryOutcome.UNVERIFIED, reason=None):
         remember_unconfirmed(app, text, sent, confirmed, outcome)
-        from samsara.dictation_history import prepare_delivery
-        prepare_delivery(app, text)
+        from samsara import dictation_history
+        dictation_history.prepare_delivery(app, text)
         from samsara.hold_diagnostics import paste_result
         paste_result(text, sent, confirmed and (outcome == DeliveryOutcome.CONFIRMED
                      or app._last_delivery is not None), reason)
+        typed_recovery = outcome in TYPED_RECOVERY_OUTCOMES
+        if typed_recovery:
+            saved = _recover_typed_delivery(app, text, feedback)
+            if attempt is not None:
+                attempt.typed_recovery = outcome
+                attempt.typed_recovery_saved = saved
+            if not return_delivery_confirmation:
+                delivery_verify.remember_standalone(app, text, False, False)
         if not return_delivery_confirmation:
-            delivery_verify.remember_standalone(app, text, sent, confirmed)
-            show_delivery_result(app, sent, outcome, feedback=feedback)
+            if not typed_recovery:
+                delivery_verify.remember_standalone(app, text, sent, confirmed)
+                show_delivery_result(app, sent, outcome, feedback=feedback)
         return DeliveryResult(sent, confirmed, outcome) if return_delivery_confirmation else sent
 
     _verdict = injection_safety.window_integrity()
@@ -312,63 +324,10 @@ def paste_preserving_clipboard(
     typed_reason = 'explicit_type_request' if explicit_type else 'under_paste_min_chars'
     _typed_failed = False
     if _typed_wanted:
-        if before_paste is not None and not before_paste():
-            logger.warning(
-                "[TYPE] Injection cancelled because the foreground target changed"
-            )
-            flight_recorder.record(
-                'inject', path='typed', why=typed_reason,
-                target_process=app._flight_foreground_process_name(),
-                chars=len(text), result='cancelled_target_changed',
-            )
-            return _result(False, False, reason='target_changed')
-        typed_proof = delivery_verify.snapshot()
-        typed_hwnd = get_foreground_hwnd_fn()
-        if before_paste is not None and not before_paste():
-            return _result(False, False, reason='target_changed')
-        from samsara.recent_privacy import before_delivery
-        if not before_delivery(app, text):
-            return _result(False, False, reason='privacy_refused')
-        app._unit_before = _editor_snapshot()
-        logger.info('[DELIVERY] route=typed reason=%s chars=%d', typed_reason, len(text))
-        typed = type_text_unicode_fn(text)
-        stopped = _typed_stop(typed)
-        if stopped == 'partial':
-            return _partial_typed_result(app, text, typed, _result)
-        if stopped == 'target_changed':
-            flight_recorder.record(
-                'inject', path='typed', why=typed_reason,
-                target_process=app._flight_foreground_process_name(),
-                chars=len(text), result='cancelled_target_changed',
-            )
-            return _result(False, False, reason='target_changed')
-        if typed:
-            verified = delivery_verify.verified_snapshot(typed_proof, text, typed_hwnd)
-            app._last_delivery = (verified, text) if verified is not None else None
-            app._record_undoable_paste(text, target_hwnd=typed_hwnd)
-            app.adaptive_learner.record_transcription(text)
-            if verified is None:
-                # 1166s: SendInput accepting every event is dispatch, not a
-                # receipt. Without exact readback this stays unverified.
-                logger.info(
-                    "[TYPE] Unicode-typed chars=%d hwnd=%r; no target readback",
-                    len(text), typed_hwnd,
-                )
-                flight_recorder.record(
-                    'inject', path='typed', why=typed_reason,
-                    target_process=app._flight_foreground_process_name(),
-                    chars=len(text), result='sent_unverified',
-                )
-                return _result(True, False, DeliveryOutcome.UNVERIFIED)
-            logger.info(
-                "[TYPE] Unicode-typed chars=%d hwnd=%r", len(text), typed_hwnd,
-            )
-            flight_recorder.record(
-                'inject', path='typed', why=typed_reason,
-                target_process=app._flight_foreground_process_name(),
-                chars=len(text), result='ok',
-            )
-            return _result(True, True, DeliveryOutcome.SENT)
+        typed_result = typed_delivery.try_typing(app, text, typed_reason, before_paste,
+                                                  type_text_unicode_fn, get_foreground_hwnd_fn, _result)
+        if typed_result is not None:
+            return typed_result
         if explicit_type:
             recovery.fail("Typing failed. Draft kept; clipboard unchanged.")
             return _result(False, False, reason='typing_failed')
@@ -382,7 +341,7 @@ def paste_preserving_clipboard(
             chars=len(text), result='failed_falling_back_to_clipboard',
         )
 
-    def _capture_target_before_paste():
+    def _capture_target_before_paste(*, typing=False):
         """Compose the caller's focus guard with undo-target capture.
 
         paste_with_preservation invokes this immediately before Ctrl+V,
@@ -395,52 +354,40 @@ def paste_preserving_clipboard(
         # Clipboard-only clients (agent typing) own a bounded delivery
         # deadline and request no readback receipt. Do not spend that budget
         # starting UIA before their final focus/cancellation guard.
+        hwnd = get_foreground_hwnd_fn() if typing else None
         if not clipboard_only:
-            paste_target['proof'] = delivery_verify.snapshot()
-        if before_paste is not None and not before_paste():
+            paste_target['proof'] = (delivery_verify.typed_snapshot(hwnd, prefer_value=True)
+                                     if typing else delivery_verify.snapshot())
+        if ((before_paste is not None and not before_paste())
+                or (typing and get_foreground_hwnd_fn() != hwnd)):
             paste_target['abort'] = 'target_changed'
             return False
         from samsara.recent_privacy import before_delivery
         if not before_delivery(app, text):
             paste_target['abort'] = 'privacy_refused'
             return False
-        paste_target['hwnd'] = get_foreground_hwnd_fn()
-        app._unit_before = _editor_snapshot()
+        paste_target['hwnd'] = hwnd if typing else get_foreground_hwnd_fn()
+        if not typing:
+            app._unit_before = _editor_snapshot()
         return True
 
-    typed_fallback_used = {"value": False, "partial": None, "reason": None}
+    fallback = {'report': None, 'reason': None}
 
     def _typed_fallback_without_clipboard():
         # 986: the allowlist chooses typed-first delivery, not whether a full
         # clipboard may prevent dictation. Do not repeat a failed typing try.
-        if (_typed_failed or typed_fallback_used['reason'] is not None
-                or not _capture_target_before_paste()):
+        if (_typed_failed or fallback['reason'] is not None
+                or not _capture_target_before_paste(typing=True)):
             return False
         reason = ('clipboard_backup_unavailable' if attempt is not None and attempt.backup_failed
                   else 'clipboard_not_ready')
-        typed_fallback_used['reason'] = reason
-        # 1187: preserve 776/977 fallback even for structured callers without UI.
-        # PLACEHOLDER COPY (1187): explain a long delivery's necessary route change.
-        show = getattr(app, '_show_outcome_chip', None)
-        if len(text) >= 300 and feedback != 'silent' and callable(show):
-            explanation = ("the clipboard couldn't be backed up" if reason == 'clipboard_backup_unavailable'
-                           else 'the clipboard is busy or not ready')
-            show(f'Typing instead of pasting because {explanation}.', 'warning')
+        fallback['reason'] = reason
         logger.warning('[DELIVERY] route=typed_fallback reason=%s chars=%d', reason, len(text))
-        # Preserve the existing debounce pacing for configured typed targets;
-        # every other target gets the primitive's paced default (1166s).
-        typed = (type_text_unicode_fn(text, key_interval=0.05)
-            if app._foreground_wants_typed_injection() else type_text_unicode_fn(text))
-        stopped = _typed_stop(typed)
-        if stopped == 'partial':
-            # A prefix may be in the target: report it as sent-unverified so
-            # nothing pastes or retypes the whole sentence on top of it.
-            typed_fallback_used["partial"] = typed
-            typed = True
-        elif stopped == 'target_changed':
-            paste_target['abort'] = 'target_changed'
-        typed_fallback_used["value"] = bool(typed)
-        return typed_fallback_used["value"]
+        options = {'key_interval': 0.05} if app._foreground_wants_typed_injection() else {}
+        fallback['report'] = typed_delivery.fallback_readback(
+            text, paste_target['proof'], paste_target['hwnd'], type_text_unicode_fn, **options)
+        readback, _ = fallback['report']
+        return readback is not None and readback.status == 'arrived'
 
     # Keep one clipboard implementation. The centralized path captures
     # the clipboard sequence number immediately after Samsara's copy, so
@@ -492,11 +439,16 @@ def paste_preserving_clipboard(
 
     if isinstance(paste_ok, Unsaveable):
         return _result(False, False, paste_ok, reason=paste_ok.kind.value)
+    if fallback['reason'] is not None:
+        # A fallback may have inserted some words even if the sender threw.
+        readback, typed = fallback['report'] or (delivery_verify.TypedReadback('not verifiable'), None)
+        return typed_delivery.finish_fallback(app, text, paste_target['proof'], paste_target['hwnd'],
+                                              readback, typed, fallback['reason'], _result)
     outcome = DeliveryOutcome.NOT_SENT if fenced and not paste_ok else receipt["outcome"]
     # Accept existing boolean observers while the native seam uses three states.
     if isinstance(outcome, bool):
         outcome = DeliveryOutcome.CONFIRMED if outcome else DeliveryOutcome.UNVERIFIED
-    if typed_fallback_used["value"] or ((paste_ok or not fenced) and _verdict is not None
+    if ((paste_ok or not fenced) and _verdict is not None
                                          and not getattr(_verdict, 'confirmed_ok', False)):
         outcome = DeliveryOutcome.UNVERIFIED
     delivery_confirmed = outcome == DeliveryOutcome.CONFIRMED
@@ -525,15 +477,11 @@ def paste_preserving_clipboard(
     elif paste_ok:
         if outcome == DeliveryOutcome.UNVERIFIED:
             logger.warning('[PASTE] Sent without target acknowledgement; text recoverable in History')
-        if typed_fallback_used["partial"] is None:  # 1166s: no undo after a partial
-            _arm_undo_after_paste(app, text, paste_target['hwnd'], get_foreground_hwnd_fn)
+        _arm_undo_after_paste(app, text, paste_target['hwnd'], get_foreground_hwnd_fn)
     else:
         logger.error("[PASTE] Ctrl+V delivery failed; text retained by caller when possible")
-    if typed_fallback_used["partial"] is not None and paste_ok and not delivery_confirmed:
-        return _partial_typed_result(app, text, typed_fallback_used["partial"], _result,
-                                     path='typed_fallback')
-    route = 'typed_fallback' if typed_fallback_used['reason'] is not None else 'clipboard'
-    route_reason = typed_fallback_used['reason'] or ('typed_failed' if _typed_failed else 'normal_dictation')
+    route = 'clipboard'
+    route_reason = 'typed_failed' if _typed_failed else 'normal_dictation'
     logger.info('[DELIVERY] route=%s reason=%s chars=%d sent=%s confirmed=%s',
                 route, route_reason, len(text), paste_ok, delivery_confirmed)
     flight_recorder.record(
@@ -543,49 +491,6 @@ def paste_preserving_clipboard(
     )
     return _result(paste_ok, delivery_confirmed, outcome,
                    paste_target.get('abort') if not paste_ok else None)
-
-
-def _typed_stop(typed):
-    """'partial' / 'target_changed' for a stopped TypedDispatch, else None.
-
-    Legacy injected callables return plain booleans (or mocks); they keep the
-    old success/failure handling because they cannot report a partial send.
-    """
-    if not isinstance(typed, TypedDispatch):
-        return None
-    if typed.state == 'partial':
-        return 'partial'
-    if typed.state == 'none' and typed.reason in ('target_changed', 'cancelled'):
-        return 'target_changed'
-    return None
-
-
-def _partial_typed_result(app, text, typed, result, *, path='typed'):
-    """1166s fence: part of the text may be in the target. Never retried.
-
-    sent=True so no caller pastes or retypes the whole sentence over the
-    prefix; confirmed=False with the existing unverified feedback, so the
-    words stay recoverable in History; no undo receipt is armed.
-    """
-    logger.warning(
-        "[TYPE] Typing stopped after %d/%d events (%s); not retried or pasted again",
-        typed.accepted, typed.total, typed.reason or 'unknown',
-    )
-    flight_recorder.record(
-        'inject', path=path, why='partial_dispatch',
-        target_process=app._flight_foreground_process_name(),
-        chars=len(text), result='partial_unverified',
-    )
-    delivered = result(True, False, DeliveryOutcome.UNVERIFIED, reason='typed_partial')
-    if isinstance(delivered, DeliveryResult):
-        delivered.dispatch = 'partial'
-    return delivered
-
-
-_UNDO_TERMINAL_PROCESSES = frozenset({
-    'windowsterminal.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe',
-    'conhost.exe', 'warp.exe', 'wezterm-gui.exe', 'alacritty.exe', 'mintty.exe',
-})
 
 
 def _arm_undo_after_paste(app, text, target_hwnd, get_foreground_hwnd_fn):
@@ -648,8 +553,19 @@ def remember_unconfirmed(app, text, sent, confirmed, outcome):
             logger.warning('[DELIVERY] unconfirmed offer unavailable')
 
 
+def _recover_typed_delivery(app, text, feedback):
+    from samsara.dictation_history import recover_delivery
+    saved = recover_delivery(app, text, save=feedback != 'silent')
+    if feedback != 'silent' and callable(show := getattr(app, '_show_outcome_chip', None)):
+        show(TYPED_RECOVERY_WARNING if saved else TYPED_UNCONFIRMED_WARNING, 'warning')
+    return saved
+
+
 def retain_failed_dictation(app, text, raw):
     """Keep wake dictation in History too, before reporting failed delivery."""
+    from samsara.dictation_history import recovered_delivery
+    if recovered_delivery(app, text):
+        return
     app.add_to_history(text, is_command=False)
     app._log_history(raw_text=raw, display_text=text, mode='wake',
                      status='failed', entry_type='dictation')
@@ -683,10 +599,11 @@ def record_undoable_paste(
     target_hwnd=_UNDO_TARGET_UNSET,
     *,
     get_foreground_hwnd_fn=_get_foreground_hwnd,
+    readback_unit=None,
 ):
     """Remember a paste and the exact window eligible for native undo."""
     app._last_dictation_text = text
-    app._undo_unit = DictationUnit.capture(
+    app._undo_unit = readback_unit if readback_unit is not None else DictationUnit.capture(
         getattr(app, '_unit_before', None), _editor_snapshot(), text)
     app._unit_before = None
     app._redo_unit = None

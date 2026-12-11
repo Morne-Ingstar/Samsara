@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
+import logging
 import threading
 
 _state = threading.local()
@@ -48,6 +49,7 @@ class _Entry:
     fingerprint: bytes = b''
     used: bool = False
     generation: int = 0
+    typed_recovery: bool = False
 
     def __call__(self):
         open_entry(self.app, self.entry_id)
@@ -95,6 +97,33 @@ def prepare_delivery(app, text):
     else:
         target = _Entry(app, fingerprint=fingerprint, used=True, generation=generation)
     _state.delivery = target
+
+
+def recover_delivery(app, text, *, save=True):
+    """Reuse the current take's History row, or save a take with no prior row."""
+    from samsara import recent_privacy
+
+    delivery = _state.delivery
+    delivery.typed_recovery = True
+    if not save:
+        return False  # The streaming final saves the full take.
+    try:
+        if delivery.entry_id is not None and (store := getattr(app, 'history_db', None)) is not None:
+            store.update_status(delivery.entry_id, 'recovered')
+        elif delivery.entry_id is None and callable(write := getattr(app, '_log_history', None)):
+            write(raw_text=text, display_text=text.strip(), status='recovered', entry_type='dictation')
+    except Exception:
+        logging.getLogger('Samsara').warning('[HISTORY] Could not save the typed recovery')
+        return False
+    _, target = getattr(app, '_recent_delivery_privacy', (None, recent_privacy.TargetPrivacy()))
+    return delivery.entry_id is not None and not recent_privacy.withhold_history(
+        target.reason, recent_privacy.store_unverified_text(app))
+
+
+def recovered_delivery(app, text):
+    delivery = getattr(_state, 'delivery', None)
+    return (delivery is not None and delivery.app is app and delivery.typed_recovery
+            and delivery.generation == _generation(app) and delivery.fingerprint == _fingerprint(text))
 
 
 def link_for(app, label):
