@@ -99,7 +99,8 @@ def test_real_host_layout_geometry(qapp, monkeypatch, palette, text_scale, size)
             assert button.height() >= home_qt._px(44)
             assert button.font().capitalization() == QFont.Capitalization.MixedCase
             assert not button.font().underline()
-            assert "font-weight: 400" in button.styleSheet()
+            # 1461: bold is the visible non-colour cue for Home links.
+            assert "font-weight: 700" in button.styleSheet()
         assert not home.findChildren(QLabel, "homeLinkSeparator")
         footer = home._footer
         assert footer.mapTo(home, QPoint()).x() == 28

@@ -1,12 +1,65 @@
 """861 Home footer: measured line breaks, one set of accessible controls."""
 from PySide6.QtCore import QRect, QSize, Qt
 from PySide6.QtGui import QFontMetrics
-from PySide6.QtWidgets import QPushButton, QSizePolicy, QWidget
+from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy, QWidget
 
+from samsara.support_feedback import DOCUMENTATION_URL
 from samsara.ui import theme
-
-
+from samsara.ui.command_cheatsheet_qt import UNAVAILABLE_TEXT
 from samsara.ui.history_view import _FlowLayout
+
+
+LINK_WEIGHT = 700
+
+
+class CatalogNote(QLabel):
+    """Keep the fallback Help link inside the wrapping status sentence."""
+
+    def __init__(self):
+        from samsara.ui.home_qt import _label_css, open_url
+
+        super().__init__()
+        self.setProperty("typeRole", "note")
+        self.setProperty("homeLink", True)
+        self.setWordWrap(True)
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.setAccessibleName("Command list unavailable")
+        self.setStyleSheet(
+            f"QLabel {{ {_label_css('note', theme.TEXT_SECONDARY, 400)} }}"
+            f"QLabel {{ border: 1px solid transparent; }}"
+            f"QLabel:focus {{ border-color: {theme.ACCENT}; border-radius: 3px; }}"
+        )
+        self._link_hovered = False
+        self.linkActivated.connect(open_url)
+        self.linkHovered.connect(self._on_link_hovered)
+        theme.theme_change_signal().changed.connect(self._style_link)
+        self._style_link()
+
+    def keyPressEvent(self, event):
+        # The focus ring belongs to the note's single link. Enter works even
+        # after hover or a palette switch has rebuilt the anchor formatting.
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.linkActivated.emit(DOCUMENTATION_URL)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _on_link_hovered(self, url):
+        self._link_hovered = bool(url)
+        self._style_link()
+        # Replacing the rich text resets QLabel's own anchor cursor.
+        if self._link_hovered:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.unsetCursor()
+
+    def _style_link(self):
+        color = theme.ACCENT_HOVER if self._link_hovered else theme.ACCENT
+        style = f"color: {color}; font-weight: {LINK_WEIGHT}; text-decoration: none;"
+        text = UNAVAILABLE_TEXT.replace('<a href=', f'<a style="{style}" href=', 1)
+        if self.text() != text:
+            self.setText(text)
 
 
 class InsetFlowLayout(_FlowLayout):

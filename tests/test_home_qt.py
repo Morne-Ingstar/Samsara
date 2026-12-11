@@ -1973,14 +1973,14 @@ class TestHomeBottom384:
             assert btn.height() >= 44
             rest = btn.styleSheet().split("}", 1)[0]
             assert "text-decoration: none" in rest
-            # Queue 843 keeps Home links plain and quiet.
-            assert "font-weight: 400" in rest
+            # 1461: bold accent text identifies links before hover.
+            assert "font-weight: 700" in rest
+            assert f"color: {theme.ACCENT};" in rest
             assert "underline" not in btn.styleSheet()
             assert btn.font().capitalization() == QFont.Capitalization.MixedCase
-            for state in ("hover", "focus"):
-                selector = 'QPushButton[keyboardFocus="true"]' if state == "focus" else "QPushButton"
-                assert f"{selector}:{state} {{ color: {theme.ACCENT};" in btn.styleSheet()
-            assert f"border: 1px solid {theme.ACCENT}" in btn.styleSheet()
+            assert f"QPushButton:hover {{ color: {theme.ACCENT_HOVER};" in btn.styleSheet()
+            assert (f'QPushButton[keyboardFocus="true"]:focus {{ border: 1px solid {theme.ACCENT}'
+                    in btn.styleSheet())
         dots = home._links_row.findChildren(QLabel, "homeLinkSeparator")
         # 843 / 861: target gaps replace decorative separator widgets.
         assert dots == []

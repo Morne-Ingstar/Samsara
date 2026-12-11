@@ -95,7 +95,8 @@ def test_ten_intervals_hide_and_fresh_show(labels, monkeypatch):
     def arm():
         original_arm()
         if spin._timer.isActive():
-            armed.append((time.monotonic(), spin._timer.interval()))
+            # Use the deadline set before QTimer.start, which can itself take time.
+            armed.append((spin._due_at, spin._timer.interval()))
 
     def once():
         starts.append(time.monotonic())
@@ -115,7 +116,7 @@ def test_ten_intervals_hide_and_fresh_show(labels, monkeypatch):
     spin.hide()
     assert len(starts) == 10
     assert len(armed) in (10, 11)
-    assert all(start-at >= delay/1000-.001 for start, (at, delay) in zip(starts, armed))
+    assert all(start >= due_at for start, (due_at, _) in zip(starts, armed))
     assert {delay for _, delay in armed} == {20, 40}
     assert all(.018 <= b-a < .15 for a, b in zip(starts, starts[1:]))
     QTest.qWait(80)

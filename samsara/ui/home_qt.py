@@ -60,7 +60,7 @@ from samsara import __version__, command_catalog, config_defaults, outcome_ring 
 from samsara.log import get_logger
 from samsara.session_modes import CHIP_CHECK, CHIP_CROSS
 from samsara.ui import context_help_qt, home_signals, theme
-from samsara.ui.command_cheatsheet_qt import UNAVAILABLE_TEXT
+from samsara.ui.home_layout_qt import CatalogNote, LINK_WEIGHT
 # One wrapping row layout, shared with the History view that introduced it
 # (queue 79): controls wrap to the next line instead of clipping.
 from samsara.ui.history_view import _FlowLayout as FlowLayout
@@ -1296,16 +1296,7 @@ def _card() -> QFrame:
 
 
 def _link(text: str, url: str) -> QPushButton:
-    """A small capitals link (384): quiet at rest, accent on hover/focus, not
-    a filled control. It is a QPushButton and not a rich-text QLabel so it
-    is in the tab order, reachable by keyboard, and its accessible name is
-    its visible text (WCAG Label in Name).
-
-    It keeps the page's 44 px target floor: the text is small and quiet, but
-    the button around it is not. The extra height is transparent padding, so
-    the link still READS as one line of small type while being as easy to
-    hit as every other control on Home.
-    """
+    """A footer link with a 44 px target and a keyboard focus ring."""
     btn = QPushButton(text)
     btn.setAccessibleName(text)
     btn.setAccessibleDescription(url)
@@ -1319,11 +1310,10 @@ def _link(text: str, url: str) -> QPushButton:
     btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
     btn.setStyleSheet(
         f"QPushButton {{ background: transparent; border: 1px solid transparent; padding: 0;"
-        f" color: {theme.TEXT_SECONDARY}; text-decoration: none; font-weight: 400;"
+        f" color: {theme.ACCENT}; text-decoration: none; font-weight: {LINK_WEIGHT};"
         f" font-size: {_px(theme.TYPE_MIN)}px; text-align: left; }}"
-        f"QPushButton:hover {{ color: {theme.ACCENT}; }}"
-        f"QPushButton:focus {{ color: {theme.ACCENT};"
-        f" border: 1px solid {theme.ACCENT}; border-radius: 3px; }}"
+        f"QPushButton:hover {{ color: {theme.ACCENT_HOVER}; background: {theme.BG2}; }}"
+        f"QPushButton:focus {{ border: 1px solid {theme.ACCENT}; border-radius: 3px; }}"
     )
     btn.ensurePolished()
     font = btn.font()
@@ -1880,12 +1870,7 @@ class HomePage(QWidget):
         heading.setStyleSheet(_label_css("section label", theme.ACCENT, 700))
         heading.setMinimumHeight(_px(22))
         lay.addWidget(heading)
-        self._catalog_note = _label(UNAVAILABLE_TEXT, role="note", color=theme.TEXT_SECONDARY,
-                                    wrap=True)
-        self._catalog_note.setTextFormat(Qt.TextFormat.RichText)
-        self._catalog_note.setOpenExternalLinks(True)
-        self._catalog_note.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
-        self._catalog_note.setAccessibleName("Command list unavailable")
+        self._catalog_note = CatalogNote()
         self._catalog_note.setVisible(self._records is None)
         lay.addWidget(self._catalog_note)
 
