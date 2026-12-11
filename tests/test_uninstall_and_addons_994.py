@@ -89,9 +89,14 @@ def test_addon_rows_follow_publication_on_refresh(qapp, world, include_installed
             command["size_bytes"] = 123 if published else None
             page.refresh()
             qapp.processEvents()
-            assert ("command-model" in page._rows) is published
-            assert "cuda-pack" not in page._rows
-            assert all(c["available"] for c in page.listed)
+            if include_installed:  # 1437f: Settings keeps unpublished packs visible.
+                command_action = page._rows["command-model"]["get"].text()
+                assert command_action == ("Get Command model" if published else "Download unavailable")
+                assert page._rows["cuda-pack"]["get"].text() == "Download unavailable"
+            else:
+                assert ("command-model" in page._rows) is published
+                assert "cuda-pack" not in page._rows
+                assert all(c["available"] for c in page.listed)
             assert not any("Coming soon" in label.text()
                            for label in host.findChildren(QLabel) if label.isVisibleTo(host))
     finally:

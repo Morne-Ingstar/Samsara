@@ -21,11 +21,11 @@ def test_settings_filters_hardware_but_keeps_unknown_selectable(qapp, world, gpu
         include_installed=True, run_in_thread=False)
     try:
         page.refresh()
-        assert ('cuda-pack' in page._rows) is visible
-        assert 'command-model' not in page._rows
-        if visible:
-            action = page._rows['cuda-pack']['get']
-            assert isinstance(action, QPushButton) and action.isEnabled() and action.text()
+        # 1437f: Settings shows CUDA even when the download action is disabled.
+        action = page._rows['cuda-pack']['get']
+        assert isinstance(action, QPushButton) and action.text()
+        assert action.isEnabled() is visible
+        assert page._rows['command-model']['get'].text() == 'Download unavailable'
     finally:
         host.close()
 
@@ -92,10 +92,17 @@ def test_bundled_wake_models_never_have_a_components_row(qapp, world, include_in
         downloads_dir=world['downloads'], gpu_probe=lambda: True,
         include_installed=include_installed, run_in_thread=False)
     try:
-        assert [c['id'] for c in page.refresh()] == ['cuda-pack']
-        assert set(page._rows) == {'cuda-pack'}
-        assert not any('Wake-word models' in label.text() for label in page.widget.findChildren(QLabel))
-        page.start_fetch('wake-word-models')
+        # 1437f: Settings lists known packs, while first run still omits wake models.
+        expected = {'cuda-pack', 'wake-word-models', 'command-model'} if include_installed else {'cuda-pack'}
+        assert {c['id'] for c in page.refresh()} == expected
+        assert set(page._rows) == expected
+        wake_labels = [label for label in page.widget.findChildren(QLabel) if 'Wake-word models' in label.text()]
+        assert bool(wake_labels) is include_installed
+        if include_installed:
+            status = page._rows['wake-word-models']['get'].text()
+            assert status == ('Installed' if installed else 'Get Wake-word models')
+        if installed or not include_installed:
+            page.start_fetch('wake-word-models')
         assert not world['requests']
     finally:
         host.close()

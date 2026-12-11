@@ -127,9 +127,15 @@ def _cache_manifest(manifest: dict, downloads_dir: Path) -> None:
     downloads_dir = Path(downloads_dir)
     downloads_dir.mkdir(parents=True, exist_ok=True)
     target = downloads_dir / "manifest.json"
-    tmp = target.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, target)
+    with tempfile.NamedTemporaryFile(dir=downloads_dir, suffix=".tmp", delete=False) as fh:
+        tmp = Path(fh.name)
+        try:
+            fh.write((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+            fh.close()
+            os.replace(tmp, target)
+        finally:
+            fh.close()
+            tmp.unlink(missing_ok=True)
 
 
 def component_installed(component: dict, app_root, downloads_dir) -> bool:
@@ -535,17 +541,45 @@ def _make_progress_window(count: int):
 # Wizard page
 # ---------------------------------------------------------------------------
 
-def _load_manifest_default() -> dict:
+def _load_manifest_default(*, refresh=False) -> dict:
     """The wizard's default manifest source: a manifest cached beside the
     downloads (written by the installer's fetch), else the release URL."""
     from samsara import __version__  # noqa: PLC0415
 
-    cached = default_downloads_dir() / "manifest.json"
-    if cached.is_file():
-        manifest = components.load_manifest(cached)
-        if manifest["app_version"] == __version__:
+    if not refresh:
+        manifest = _read_local_catalog(default_downloads_dir() / "manifest.json")
+        if manifest is not None:
             return manifest
-    return components.load_release_manifest(__version__)
+    manifest = components.load_release_manifest(__version__)
+    if refresh and manifest["app_version"] != __version__:
+        raise components.ManifestError(["No component catalog for this app version"])
+    return manifest
+
+
+def _read_local_catalog(path: Path, *, bundled=False) -> Optional[dict]:
+    """Read either the bundled sidecar or a cached release manifest from disk."""
+    from samsara import __version__  # noqa: PLC0415
+
+    try:
+        if bundled:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict) or doc.get("schema_version") != 1:
+                return None
+            entries = doc.get("components")
+            if not isinstance(entries, list) or not entries:
+                return None
+            ids = set()
+            for index, entry in enumerate(entries):
+                if components.validate_component(entry, index) or entry["id"] in ids:
+                    return None
+                ids.add(entry["id"])
+        else:
+            doc = components.load_manifest(path)
+    except (OSError, TypeError, ValueError):
+        return None
+    if doc.get("app_version") == __version__:
+        return doc
+    return None
 
 
 def _qt_widget_is_valid(widget) -> bool:
@@ -577,31 +611,34 @@ _FIRST_RUN_NETWORK_COPY = (
 class ComponentsPage:
     """The wizard's optional-components page, built on a QWidget the caller
     owns. Rows: name, size, what it enables, a "Get <name>" button or an
-    Installed status. Unusable downloads have no row. A progress bar and a
-    "Cancel <name>" button while fetching. One "Later" button advances.
+    Installed status. Settings also lists packs without an available download.
+    A progress bar and a "Cancel <name>" button appear while fetching.
+    One "Later" button advances.
 
     Accessibility: every button is at least 44 px tall with its visible
     text as its accessible name; rows are in tab order top to bottom.
     """
 
     def __init__(self, parent_widget, *, on_later: Callable[[], None],
-                 manifest_loader: Callable[[], dict] = _load_manifest_default,
+                 manifest_loader: Optional[Callable[[], dict]] = None,
                  app_root=None, downloads_dir=None, opener=None,
-                 gpu_probe: Callable[[], Optional[bool]] = nvidia_gpu_present,
+                 gpu_probe: Optional[Callable[[], Optional[bool]]] = None,
                  run_in_thread: bool = True, include_installed: bool = False,
                  show_later: bool = True):
         from PySide6.QtCore import Qt  # noqa: PLC0415
-        from PySide6.QtWidgets import QLabel, QPushButton, QVBoxLayout, QWidget  # noqa: PLC0415
+        from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget  # noqa: PLC0415
 
         from samsara.ui import theme  # noqa: PLC0415
 
         self._parent = parent_widget
         self._on_later = on_later
-        self._loader = manifest_loader
+        self._loader = manifest_loader or (lambda: _load_manifest_default(refresh=True))
         self._app_root = Path(app_root) if app_root else default_app_root()
         self._downloads = Path(downloads_dir) if downloads_dir else default_downloads_dir()
         self._opener = opener
-        self._gpu_probe = gpu_probe
+        self._gpu_probe = gpu_probe or nvidia_gpu_present
+        self._gpu = None
+        self._gpu_probe_started = False
         self._threaded = run_in_thread
         self._include_installed = include_installed
         self._manifest: Optional[dict] = None
@@ -609,17 +646,15 @@ class ComponentsPage:
         self._cancel_flags: dict = {}
         self._workers: dict = {}
         self._close_hooked = None
-        self._error: Optional[str] = None
         self._manifest_generation = 0
+        self._checking = False
 
         self.widget = QWidget(parent_widget)
         lay = QVBoxLayout(self.widget)
         lay.setContentsMargins(28, 16, 28, 16)
         lay.setSpacing(12)
-        self._intro = QLabel(
-            "Optional parts you can add now or any time later from Settings. "
-            "Select ‘Check what's available’ to contact GitHub."
-        )
+        # PLACEHOLDER COPY (1437b)
+        self._intro = QLabel("Select ‘Check what's available’ to refresh the list from GitHub.")
         self._intro.setWordWrap(True)
         self._intro.setStyleSheet(f"color:{theme.TEXT_SECONDARY};font-size:{theme.TYPE_BODY}px;")
         lay.addWidget(self._intro)
@@ -631,6 +666,7 @@ class ComponentsPage:
         self._check_btn.setAccessibleName("Check what's available")
         self._check_btn.setMinimumHeight(MIN_TARGET)
         self._check_btn.setMinimumWidth(MIN_TARGET)
+        self._check_btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self._check_btn.clicked.connect(self.refresh_async)
         lay.addWidget(self._check_btn, alignment=Qt.AlignmentFlag.AlignLeft)
         self._status = QLabel("")
@@ -654,40 +690,57 @@ class ComponentsPage:
         self._later_btn.setVisible(show_later)
         lay.addWidget(self._later_btn, alignment=Qt.AlignmentFlag.AlignLeft)
         self._Qt = Qt
+        bundled = _read_local_catalog(self._app_root / "components-catalog.json", bundled=True)
+        cached = _read_local_catalog(self._downloads / "manifest.json")
+        self._manifest = cached or bundled
+        self._rebuild()
 
     # ---- data ------------------------------------------------------------
 
     def refresh(self) -> list:
-        """Reload the manifest and rebuild the rows. Returns the listed
-        components (missing, in order). Never raises: a manifest that cannot
-        be loaded becomes a visible status line and an empty list."""
+        """Explicitly refresh the catalog and return the listed packs."""
+        if self._checking or self._cancel_flags:
+            return self.listed
         self._hook_window_close()
         self._manifest_generation += 1
+        generation = self._manifest_generation
         try:
-            self._manifest = self._loader()
-            self._error = None
+            manifest = self._fetch_catalog()
         except Exception as exc:  # noqa: BLE001
-            self._manifest = None
-            self._error = f"The component list is unavailable right now ({exc}). You can add components later from Settings."
-        self._rebuild()
-        return list(self._listed)
+            self._finish_manifest_refresh(generation, None, str(exc))
+        else:
+            self._finish_manifest_refresh(generation, manifest, None)
+        return self.listed
+
+    def _fetch_catalog(self):
+        manifest = self._loader()
+        if "app_version" in manifest and not components.validate_manifest(manifest):
+            try:
+                _cache_manifest(manifest, self._downloads)
+            except OSError as exc:
+                logger.warning("Could not cache the component catalog: %s", exc)
+        return manifest
 
     def refresh_async(self) -> list:
         """Load the manifest without blocking the Qt event thread."""
+        if self._checking or self._cancel_flags:
+            return self.listed
         self._hook_window_close()
         if not self._threaded:
             return self.refresh()
         self._manifest_generation += 1
         generation = self._manifest_generation
+        self._checking = True
         if _qt_widget_is_valid(self._check_btn):
             self._check_btn.setEnabled(False)
             self._check_btn.setText("Checking…")
+        self._sync_row_actions()
         self._status.setText("Loading component list…")
         self._status.show()
 
         def _load():
             try:
-                manifest = self._loader()
+                manifest = self._fetch_catalog()
             except Exception as exc:  # noqa: BLE001
                 msg = str(exc)
                 self._post(lambda message=msg: self._finish_manifest_refresh(generation, None, message))
@@ -695,7 +748,7 @@ class ComponentsPage:
                 self._post(lambda: self._finish_manifest_refresh(generation, manifest, None))
 
         thread_registry.spawn("components.manifest", _load, daemon=True)
-        return list(getattr(self, "_listed", []))
+        return self.listed
 
     def _finish_manifest_refresh(self, generation: int, manifest, error):
         if (not _qt_widget_is_valid(self.widget)
@@ -704,17 +757,22 @@ class ComponentsPage:
                 or not _qt_widget_is_valid(self._rows_host)
                 or generation != self._manifest_generation):
             return
+        self._checking = False
         self._check_btn.setEnabled(True)
         self._check_btn.setText("Check what's available")
         if error is None:
-            self._manifest, self._error = manifest, None
+            self._manifest = manifest
+            self._rebuild()
         else:
-            self._manifest = None
-            self._error = (
-                f"The component list is unavailable right now ({error}). "
-                "You can add components later from Settings."
-            )
-        self._rebuild()
+            if self._manifest is None:
+                self._status.setText(
+                    f"The component list is unavailable right now ({error}). "
+                    "You can add components later from Settings."
+                )
+            else:
+                self._status.setText("Couldn't refresh the list. Showing the last available list.")
+            self._status.show()
+            self._sync_row_actions()
 
     @property
     def listed(self) -> list:
@@ -733,24 +791,20 @@ class ComponentsPage:
         self._listed = []
         self._status.show()
         if self._manifest is None:
-            self._status.setText(self._error or "")
+            self._status.hide()
             return
-        gpu = None
-        self._listed = (
-            [c for c in self._manifest["components"]
-             if _optional_component(c) and (c.get("available")
-                 or component_installed(c, self._app_root, self._downloads))]
-            if self._include_installed else
-            missing_components(self._manifest, self._app_root, self._downloads)
-        )
-        if any("nvidia_gpu" in c.get("requires", []) for c in self._listed):
-            gpu = self._gpu_probe()
-        # 1016: bundled wake models have no add/remove action; hide them here.
-        # Keep installed legacy add-ons visible, hide unusable downloads.
-        self._listed = [c for c in self._listed
-                        if c["id"] != "wake-word-models" and (
-                            component_installed(c, self._app_root, self._downloads)
-                            or component_note(c, gpu) != NO_NVIDIA)]
+        if self._include_installed:
+            self._listed = [c for c in self._manifest["components"] if _optional_component(c)]
+            if any(c["id"] == "cuda-pack" for c in self._listed):
+                self._probe_gpu()
+        else:
+            self._listed = missing_components(self._manifest, self._app_root, self._downloads)
+            if any("nvidia_gpu" in c.get("requires", []) for c in self._listed):
+                self._probe_gpu()
+            # First-run setup offers addable downloads only.
+            self._listed = [c for c in self._listed
+                            if c["id"] != "wake-word-models"
+                            and component_note(c, self._gpu) != NO_NVIDIA]
         if not self._listed:
             self._status.setText("Everything is installed.")
             return
@@ -766,12 +820,18 @@ class ComponentsPage:
             title.setStyleSheet(f"color:{theme.TEXT_PRIMARY};font-size:{theme.TYPE_BODY}px;font-weight:600;")
             title.setAccessibleName(component["name"])
             cl.addWidget(title)
-            benefit = QLabel(COMPONENT_BENEFITS.get(component["id"], component.get("description", "")))
+            cid = component["id"]
+            purpose = COMPONENT_BENEFITS.get(cid, component.get("description", ""))
+            if cid == "cuda-pack" and self._include_installed:
+                purpose = "GPU acceleration for dictation."
+            benefit = QLabel(purpose)
             benefit.setWordWrap(True)
             benefit.setStyleSheet(f"color:{theme.TEXT_SECONDARY};font-size:{theme.TYPE_MIN}px;")
             cl.addWidget(benefit)
             installed = component_installed(component, self._app_root, self._downloads)
-            note = None if installed else component_note(component, gpu)
+            note = None if installed else component_note(component, self._gpu)
+            if self._include_installed:
+                note = "Not installed" if not installed else None
             row = QHBoxLayout()
             row.setSpacing(12)
             get_btn = QPushButton(f"Get {component['name']}")
@@ -792,6 +852,7 @@ class ComponentsPage:
             cancel_btn.clicked.connect(lambda _=False, c=component: self.cancel_fetch(c["id"]))
             row.addWidget(cancel_btn)
             note_lbl = QLabel(note or "")
+            note_lbl.setWordWrap(True)
             note_lbl.setAccessibleName(f"{component['name']} note")
             note_lbl.setStyleSheet(f"color:{theme.WARNING};font-size:{theme.TYPE_MIN}px;")
             note_lbl.setVisible(bool(note))
@@ -813,9 +874,12 @@ class ComponentsPage:
             status = None
             if components.pending_component(self._app_root, component).exists():
                 status = "Restart needed"
+                note_lbl.hide()
                 result.setText(components.pending_install_message(self._app_root, component))
             elif installed:
                 status = "Installed"
+            elif not component.get("available"):
+                status = "Download unavailable"
             if status:
                 label = QLabel(status)
                 label.setAccessibleName(f"{component['name']}: {status}")
@@ -831,6 +895,8 @@ class ComponentsPage:
                 "bar": bar, "result": result, "note": note_lbl,
                 "generation": self._manifest_generation,
             }
+        self._update_cuda_note()
+        self._sync_row_actions()
         # Tab order: top to bottom, Get then Cancel per row, Later last.
         prev = None
         for cid in [c["id"] for c in self._listed]:
@@ -842,6 +908,52 @@ class ComponentsPage:
         if prev is not None:
             QWidget.setTabOrder(prev, self._later_btn)
 
+    def _probe_gpu(self):
+        if self._gpu_probe_started:
+            return
+        self._gpu_probe_started = True
+        if not self._threaded:
+            self._gpu = self._gpu_probe()
+            return
+
+        from PySide6.QtCore import QTimer  # noqa: PLC0415
+
+        def apply(gpu):
+            self._gpu = gpu
+            if not self._include_installed:
+                if not self._checking and not self._cancel_flags:
+                    self._rebuild()
+                return
+            self._update_cuda_note()
+            self._sync_row_actions()
+
+        def probe():
+            gpu = self._gpu_probe()
+            if _qt_widget_is_valid(self.widget):
+                QTimer.singleShot(0, self.widget, lambda: apply(gpu))
+
+        thread_registry.spawn("components.gpu", probe, daemon=True)
+
+    def _update_cuda_note(self):
+        row = self._rows.get("cuda-pack")
+        if not self._include_installed or row is None:
+            return
+        installed = row["get"].text() == "Installed"
+        detail = "Requires an NVIDIA GPU."
+        if not installed and self._gpu is True:
+            detail = "Installing this pack makes dictation faster."
+        prefix = "" if installed or row["get"].text() == "Restart needed" else "Not installed. "
+        row["note"].setText(prefix + detail)
+        row["note"].show()
+
+    def _sync_row_actions(self):
+        for cid, row in self._rows.items():
+            button = row["get"]
+            if hasattr(button, "clicked"):
+                needs_nvidia = "nvidia_gpu" in row["component"].get("requires", [])
+                button.setEnabled(not self._checking and cid not in self._cancel_flags
+                                  and not (needs_nvidia and self._gpu is False))
+
     # ---- actions ---------------------------------------------------------
 
     def start_fetch(self, component_id: str):
@@ -850,9 +962,11 @@ class ComponentsPage:
             return
         if not hasattr(row["get"], "clicked") or not row["get"].isEnabled():
             return
+        self._hook_window_close()
         component = row["component"]
         flag = threading.Event()
         self._cancel_flags[component_id] = flag
+        self._check_btn.setEnabled(False)
         row["get"].setEnabled(False)
         row["cancel"].setVisible(True)
         row["bar"].setVisible(True)
@@ -941,6 +1055,12 @@ class ComponentsPage:
             def eventFilter(self, obj, event):
                 if event.type() == QEvent.Type.Close:
                     page._manifest_generation += 1
+                    if page._checking:
+                        page._checking = False
+                        page._check_btn.setEnabled(True)
+                        page._check_btn.setText("Check what's available")
+                        page._status.hide()
+                        page._sync_row_actions()
                     page.cancel_all()
                 return False
 
@@ -958,11 +1078,14 @@ class ComponentsPage:
                 or not _qt_widget_is_valid(self.widget)
                 or any(not _qt_widget_is_valid(row[key]) for key in ("cancel", "bar", "result", "get"))):
             return
+        self._cancel_flags.pop(component_id, None)
+        self._workers.pop(component_id, None)
+        self._check_btn.setEnabled(not self._cancel_flags)
         row["cancel"].setVisible(False)
         row["bar"].setVisible(False)
         row["result"].setText(message)
         if retry:
-            row["get"].setEnabled(True)
+            self._sync_row_actions()
             return
         # 1016: replace only this action; other in-flight rows keep their callbacks.
         from PySide6.QtWidgets import QLabel  # noqa: PLC0415
@@ -976,6 +1099,8 @@ class ComponentsPage:
         button.hide()
         button.deleteLater()
         row["get"] = label
+        row["note"].hide()
+        self._update_cuda_note()
 
     def _post(self, fn):
         """Run fn on the Qt thread (the fetch runs on a worker)."""

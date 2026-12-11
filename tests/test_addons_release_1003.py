@@ -424,9 +424,9 @@ def test_components_render_only_optional_packs(tmp_path, qapp, include_installed
                              gpu_probe=lambda: True, run_in_thread=False,
                              include_installed=include_installed)
     listed = page.refresh()
-    expected = {"cuda-pack"}  # 1016: bundled wake models have no Components row.
-    if include_installed:
-        expected.add("gesture-control")
+    expected = {"cuda-pack"}  # First run offers addable downloads only.
+    if include_installed:  # 1437f: Settings also lists installed and unavailable packs.
+        expected.update({"gesture-control", "wake-word-models", "command-model"})
         assert page._rows["gesture-control"]["get"].text() == "Installed"
     assert {c["id"] for c in listed} == expected
     assert set(page._rows) == expected
