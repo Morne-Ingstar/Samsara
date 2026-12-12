@@ -92,7 +92,7 @@ def test_new_ordinary_status_waits_until_four_seconds(display):
     _assert_error_dwell(display, STATUS_ID)
 
 
-def test_status_after_draft_projection_replaces_full_error_at_125_ms(display):
+def test_status_after_draft_projection_waits_until_four_seconds(display):
     manager = _stage_document(display)
     _show_error(display)
     _clear_document(display, manager)
@@ -101,8 +101,8 @@ def test_status_after_draft_projection_replaces_full_error_at_125_ms(display):
     display.show(STATUS_ID)
 
     if display.c:
-        assert display.clock[0] == FOLLOWUP_S
-        assert _visible_id(display) == STATUS_ID
+        # 1421: Full now keeps the original deadline across a draft revision.
+        _assert_error_dwell(display, STATUS_ID)
     else:
         _assert_error_dwell(display, STATUS_ID)
 

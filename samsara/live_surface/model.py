@@ -373,14 +373,23 @@ class LiveSurfaceModel:
         # editing or dictating). Keep the old receipt until its replacement
         # arrives; repeated projections of the same revision are not actions.
         document_action = self._notice_document != (self.document_id, self.revision)
+        preserve_error = (
+            self._question is None
+            and self._notice.feedback is FeedbackKind.ERROR
+            and self._notice.owner != "draft"
+            and self._notice.expires_at is not None
+            and purpose is FeedbackPurpose.RESULT
+            and feedback in (FeedbackKind.INFORMATION, FeedbackKind.SUCCESS)
+        )
+        if document_action:
+            # Retire the old queue before accepting the new draft's receipt.
+            self._waiting_notices.clear()
         if event.owner != 'dictation_retry' and message_should_wait(self._notice.feedback, feedback,
-                               protected=self._message_protected(now) and not document_action,
+                               protected=self._message_protected(now) and (not document_action or preserve_error),
                                current_purpose=self._notice.purpose, current_owner=self._notice.owner,
                                incoming_purpose=purpose, incoming_owner=event.owner):
             self._waiting_notices.push(event, feedback, purpose)
             return
-        if document_action:
-            self._waiting_notices.clear()
         self._notice_document = (self.document_id, self.revision)
         if purpose is FeedbackPurpose.QUESTION:
             self._question = candidate
