@@ -1,5 +1,5 @@
 """Win32 clipboard snapshots, lossless image preparation and prepared transactions."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from io import BytesIO
 import struct
@@ -30,6 +30,7 @@ class UnsaveableKind(str, Enum):
 @dataclass(frozen=True)
 class Unsaveable:
     kind: UnsaveableKind
+    preflight_refusal: bool = field(default=False, compare=False, repr=False)
 
     def __bool__(self):
         return False
@@ -37,6 +38,16 @@ class Unsaveable:
 
 def is_image_format(cb, fmt, name):
     return fmt in (cb.CF_BITMAP, cb.CF_DIB, cb.CF_DIBV5) or (name or '').casefold() in _IMAGE_NAMES
+
+
+def has_image_format(cb):
+    """Check advertised formats after a failed backup, without opening the clipboard."""
+    api = cb._user32
+    if cb.sys.platform != 'win32' or api is None:
+        return False
+    return (any(api.IsClipboardFormatAvailable(fmt) for fmt in (cb.CF_BITMAP, cb.CF_DIB, cb.CF_DIBV5))
+            or any((fmt := api.RegisterClipboardFormatW(name)) and api.IsClipboardFormatAvailable(fmt)
+                   for name in _IMAGE_NAMES))
 
 
 def _owner_process(cb, owner):
@@ -681,10 +692,10 @@ def paste_with_fence(cb, text, paste_delay, restore_delay, before_paste,
         if not staging_allowed():
             return False
         saved = cb.preflight_clipboard()
-        if isinstance(saved, Unsaveable):
-            return cb.recovery.unsaveable(saved.kind)
-        if not saved.source_seq:
-            return cb.recovery.unsaveable(UnsaveableKind.UNREADABLE)
+        if isinstance(saved, Unsaveable) or not saved.source_seq:
+            kind = saved.kind if isinstance(saved, Unsaveable) else UnsaveableKind.UNREADABLE
+            refusal = cb.recovery.unsaveable(kind)
+            return replace(refusal, preflight_refusal=True) if kind != UnsaveableKind.CHANGED else refusal
 
         published = {}
         restore_handles = {}

@@ -279,12 +279,14 @@ def _hold(s, text='Synthetic fenced hold.'):
     return paste.paste_ordinary_hold(s.app, text)
 
 
-def _refused_hold(s, caplog, reason):
+def _refused_hold(s, caplog, reason, *, image=False):
     initial = dict(s.fake.formats)
+    if image:
+        s.typed.return_value = False  # 1463c: preserve the refusal check with zero input accepted.
     with caplog.at_level('INFO', logger='Samsara'):
         assert _hold(s) is False
     assert f'unsaveable({reason})' in caplog.text
-    s.typed.assert_not_called()
+    assert s.typed.call_count == int(image)
     assert s.fake.formats == initial and s.fake.empties == 0 and not s.target.pasted
 
 
@@ -303,7 +305,7 @@ def test_over_cap_text_stays_on_clipboard(session, caplog, monkeypatch, size_mb)
 def test_large_or_unsnapshottable_image_stays_on_clipboard(session, caplog, fmt, expected):
     session.fake.formats = {fmt: b'synthetic image'}
     session.fake.size_override = {fmt: 200 * 1024 * 1024}
-    _refused_hold(session, caplog, expected)
+    _refused_hold(session, caplog, expected, image=True)
 
 
 def test_many_formats_total_memory_budget_keeps_all_formats(session, caplog, monkeypatch):
@@ -338,11 +340,12 @@ def test_refusal_keeps_exact_draft_without_opening_choices(session):
 def test_standalone_refusal_is_visible_and_clipboard_unchanged(session):
     s = session
     s.app._show_outcome_chip = Mock()
+    s.typed.return_value = False  # 1463c: the one Hold fallback accepts zero input.
     original = dict(s.fake.formats)
     assert _hold(s, 'Synthetic refused delivery.') is False
     s.app._show_outcome_chip.assert_called_once_with(paste.FAILED_DELIVERY, 'error')
     assert s.fake.formats == original and not s.target.pasted
-    s.typed.assert_not_called()
+    s.typed.assert_called_once()
     assert recovery.current_attempt() is None
 
 

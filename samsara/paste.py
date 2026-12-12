@@ -10,7 +10,7 @@ import ctypes
 import logging
 import time
 from samsara.log import describe_text, safe_exception
-from samsara import flight_recorder, injection_safety
+from samsara import clipboard, flight_recorder, injection_safety
 from samsara import clipboard_recovery as recovery
 from samsara import delivery_verify, typed_delivery
 from samsara.typed_dispatch import TERMINAL_PROCESSES as _UNDO_TERMINAL_PROCESSES
@@ -22,6 +22,7 @@ from samsara.clipboard import (
     paste_with_preservation,
     type_text_unicode,
 )
+from samsara.clipboard_snapshot import has_image_format
 from samsara.constants import CLIPBOARD_PASTE_DELAY, CLIPBOARD_RESTORE_DELAY
 from samsara.handlers import _get_foreground_hwnd
 from samsara.runtime import thread_registry
@@ -373,17 +374,21 @@ def paste_preserving_clipboard(
 
     fallback = {'report': None, 'reason': None}
 
-    def _typed_fallback_without_clipboard():
+    def _typed_fallback_without_clipboard(hold_guard=None):
         # 986: the allowlist chooses typed-first delivery, not whether a full
         # clipboard may prevent dictation. Do not repeat a failed typing try.
         if (_typed_failed or fallback['reason'] is not None
+                or (hold_guard is not None and not hold_guard())
                 or not _capture_target_before_paste(typing=True)):
             return False
-        reason = ('clipboard_backup_unavailable' if attempt is not None and attempt.backup_failed
+        options = {'key_interval': 0.05} if app._foreground_wants_typed_injection() else {}
+        if hold_guard is not None and not hold_guard():
+            return False
+        backup_refused = hold_guard is not None or (attempt is not None and attempt.backup_failed)
+        reason = ('clipboard_backup_unavailable' if backup_refused
                   else 'clipboard_not_ready')
         fallback['reason'] = reason
         logger.warning('[DELIVERY] route=typed_fallback reason=%s chars=%d', reason, len(text))
-        options = {'key_interval': 0.05} if app._foreground_wants_typed_injection() else {}
         fallback['report'] = typed_delivery.fallback_readback(
             text, paste_target['proof'], paste_target['hwnd'], type_text_unicode_fn, **options)
         readback, _ = fallback['report']
@@ -395,6 +400,7 @@ def paste_preserving_clipboard(
     # by restoring our stale snapshot.
     if fenced:
         paste_target['hwnd'] = get_foreground_hwnd_fn()
+        hold_target = clipboard._paste_target() if ordinary_hold and not clipboard_only else None
 
         def staging_guard():
             if ((before_paste is not None and not before_paste())
@@ -426,6 +432,18 @@ def paste_preserving_clipboard(
             incomplete_snapshot_fallback=None,
             delivery_observer=lambda outcome: receipt.update(outcome=outcome),
         )
+        if hold_target and isinstance(paste_ok, Unsaveable) and paste_ok.preflight_refusal:
+            def hold_guard():
+                return (hold_target[0] == paste_target['hwnd'] and staging_guard()
+                        and clipboard._paste_target_matches(hold_target))
+
+            try:
+                # A failed or timed-out helper may report no formats at all.
+                if has_image_format(clipboard):
+                    _typed_fallback_without_clipboard(hold_guard)
+            except Exception:
+                # An exception after admission does not establish zero input.
+                logger.warning('[TYPE] Hold fallback did not complete')
     else:
         receipt = {"outcome": DeliveryOutcome.SENT}
         paste_ok = paste_with_preservation_fn(
@@ -437,13 +455,15 @@ def paste_preserving_clipboard(
             delivery_observer=lambda outcome: receipt.update(outcome=outcome),
         )
 
-    if isinstance(paste_ok, Unsaveable):
-        return _result(False, False, paste_ok, reason=paste_ok.kind.value)
     if fallback['reason'] is not None:
         # A fallback may have inserted some words even if the sender threw.
         readback, typed = fallback['report'] or (delivery_verify.TypedReadback('not verifiable'), None)
-        return typed_delivery.finish_fallback(app, text, paste_target['proof'], paste_target['hwnd'],
-                                              readback, typed, fallback['reason'], _result)
+        # Keep the original refusal feedback when the sender accepted no input.
+        if not isinstance(paste_ok, Unsaveable) or (ordinary_hold and readback is not None):
+            return typed_delivery.finish_fallback(app, text, paste_target['proof'], paste_target['hwnd'],
+                                                  readback, typed, fallback['reason'], _result)
+    if isinstance(paste_ok, Unsaveable):
+        return _result(False, False, paste_ok, reason=paste_ok.kind.value)
     outcome = DeliveryOutcome.NOT_SENT if fenced and not paste_ok else receipt["outcome"]
     # Accept existing boolean observers while the native seam uses three states.
     if isinstance(outcome, bool):

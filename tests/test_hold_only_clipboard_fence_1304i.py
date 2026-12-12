@@ -99,9 +99,10 @@ def test_ordinary_hold_screenshot_and_history_recovery(delivery, monkeypatch, ba
     d.app._session_mode_manager = None
     if backup_fails:
         d.fake.no_data_formats.add(cb.CF_DIB)
+        d.typed.return_value = False  # 1463c: the fallback accepts zero input.
     initial = d.fake.seq
     assert _batch_hold(d) is not backup_fails
-    d.typed.assert_not_called()
+    assert d.typed.call_count == int(backup_fails)  # 1463c: only the refused image tries typing.
     d.app.add_to_history.assert_called_once_with(WORDS, is_command=False)
     entry = dictation_history.entry_for(d.app)
     assert d.history.recent(1)[0]['display_text'] == WORDS

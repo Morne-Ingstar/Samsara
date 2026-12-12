@@ -597,8 +597,10 @@ def test_unresponsive_owner_keeps_clipboard_without_reading_formats(dictation, m
     s.fake.formats = dict(original)
     read = Mock(side_effect=AssertionError('must not force a hung render'))
     monkeypatch.setattr(cb._user32, 'GetClipboardData', read)
+    s.typed.return_value = False  # 1463c: the one Hold fallback accepts zero input.
     assert _fenced_standalone(s) is False
     read.assert_not_called()
+    s.typed.assert_called_once()
     assert s.fake.formats == original and not s.target.pasted
 
 
@@ -616,12 +618,14 @@ def test_incomplete_snapshot_refuses_without_clipboard_or_typing(dictation, monk
         s.fake.formats = {cb.CF_UNICODETEXT: _utf16('frozen')}
         s.fake.owner = 4242
         monkeypatch.setattr(cb._user32, 'IsHungAppWindow', lambda _h: True)
+    is_image = case in ('bitmap_no_bytes', 'over_cap_image')
+    s.typed.return_value = False  # 1463c: only a refused image attempts typing, with zero input accepted.
     original = dict(s.fake.formats)
     assert _fenced_standalone(s) is False
     assert not s.target.pasted and not s.fake.empties
     assert s.fake.formats == original
     assert _chip(s) == (paste.FAILED_DELIVERY, 'error')
-    s.typed.assert_not_called()
+    assert s.typed.call_count == int(is_image)
     _no_success(s)
 
 
@@ -630,7 +634,9 @@ def test_confirming_target_still_refuses_an_unsaved_image(dictation, monkeypatch
     s.fake.formats = {cb.CF_BITMAP: b'synthetic HBITMAP'}
     _windows_conversion(s.fake, monkeypatch, None)
     monkeypatch.setattr(cb, 'message_paste_to_focused_control', lambda: cb.DeliveryOutcome.CONFIRMED)
+    s.typed.return_value = False  # 1463c: the one Hold fallback accepts zero input.
     assert _fenced_standalone(s) is False
+    s.typed.assert_called_once()
     assert _chip(s) == (paste.FAILED_DELIVERY, 'error')
     _no_success(s)
 
