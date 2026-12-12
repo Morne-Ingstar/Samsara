@@ -74,10 +74,31 @@ def _write_probe_page(path: Path):
 <div id=cetb contenteditable=true role=textbox></div>
 <script>document.title='inject_matrix_probe';</script>""", encoding="utf-8")
 
-def _find_window():
+class _WindowLookupUnavailable(RuntimeError):
+    pass
+
+
+def _window_lookup():
+    find_window = getattr(auto, "FindWindow", None)
+    if callable(find_window):
+        return find_window
+    try:
+        from win32gui import FindWindow
+    except ImportError:
+        FindWindow = None
+    if callable(FindWindow):
+        return FindWindow
+    # PLACEHOLDER COPY (1470)
+    raise _WindowLookupUnavailable(
+        "probe browser window lookup unavailable: uiautomation.FindWindow and "
+        "win32gui.FindWindow are missing"
+    )
+
+
+def _find_window(find_window):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        hwnd = auto.FindWindow("Chrome_WidgetWin_1", "inject_matrix_probe")
+        hwnd = find_window("Chrome_WidgetWin_1", "inject_matrix_probe")
         if hwnd: return hwnd
         time.sleep(.25)
     raise RuntimeError("probe browser window did not appear")
@@ -96,11 +117,12 @@ def _read_target(_target):
     except Exception: return getattr(control, "Name", "") or ""
 
 def _run_matrix(browser, targets, strats, reps, quiet=False):
+    find_window = _window_lookup()
     saved_clipboard = pyperclip.paste(); page = Path(__file__).with_name("inject_matrix_probe.html")
     results, hwnd = [], None
     try:
         _ensure_hotkey_up(); _close_probe_windows(); _write_probe_page(page)
-        subprocess.Popen([browser, "--new-window", page.as_uri()]); hwnd = _find_window()
+        subprocess.Popen([browser, "--new-window", page.as_uri()]); hwnd = _find_window(find_window)
         table = build_strategy_table()
         for target in targets:
             for name in strats:
@@ -138,6 +160,9 @@ def main(argv=None):
     except SystemExit: raise
     except Exception as exc:
         if args.gate: print(f"INJECT_MATRIX_GATE FAIL ({exc})"); return 1
+        if isinstance(exc, _WindowLookupUnavailable):
+            print(exc, file=sys.stderr)
+            return 1
         raise
     output = _result_path(args.gate, args.label)
     output.write_text(json.dumps({"expected": TEXT, "browser": browser, "gate": args.gate, "targets": list(targets), "strategies": list(strats), "results": results}, indent=2), encoding="utf-8")
