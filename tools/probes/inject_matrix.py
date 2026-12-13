@@ -2,6 +2,7 @@
 from __future__ import annotations
 import argparse, ctypes, json, os, subprocess, sys, time
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import psutil, pyperclip, uiautomation as auto
@@ -40,7 +41,7 @@ def _experimental_strategies(text: str):
     }
 
 def build_strategy_table(text: str = TEXT):
-    return {"prod_paste_with_preservation": lambda: paste_with_preservation(text),
+    return {"prod_paste_with_preservation": partial(paste_with_preservation, text),
             "prod_type_text_unicode": lambda: type_text_unicode(text),
             **_experimental_strategies(text)}
 
@@ -85,9 +86,10 @@ def _close_probe_browser(browser_process):
 
 def _write_probe_page(path: Path):
     path.write_text("""<!doctype html><title>inject_matrix_probe</title>
-<textarea id=textarea></textarea><div id=ce contenteditable=true></div>
-<div id=cetb contenteditable=true role=textbox></div>
-<script>document.title='inject_matrix_probe';</script>""", encoding="utf-8")
+<style>[contenteditable] { min-height: 1.5em; border: 1px solid; }</style>
+<textarea id=textarea></textarea>
+<div id=ce contenteditable=true></div>
+<div id=cetb contenteditable=true role=textbox></div>""", encoding="utf-8")
 
 class _WindowLookupUnavailable(RuntimeError):
     pass
@@ -148,18 +150,103 @@ def _find_window(find_window, browser_process):
         time.sleep(.25)
     raise RuntimeError("probe browser window did not appear")
 
+def _wait_for(check, timeout, error):
+    deadline = time.monotonic() + timeout
+    while not check():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(error)
+        time.sleep(min(.05, remaining))
+
+
+def _target_has_focus(hwnd, control):
+    if auto.GetForegroundWindow() != hwnd:
+        return False
+    focused = auto.GetFocusedControl()
+    return (
+        focused is not None and auto.ControlsAreSame(focused, control)
+        and auto.GetForegroundWindow() == hwnd
+    )
+
+
+def _is_omnibox(control, _depth):
+    # Chromium exposes the shortcut through UIA, independent of the UI language.
+    return control.AcceleratorKey == "Ctrl+L" or control.Name == "Address and search bar"
+
+
 def _focus_target(hwnd, target):
     window = auto.ControlFromHandle(hwnd)
-    if target == "omnibox": window.SetFocus(); auto.SendKeys("^l"); return
-    control = window.EditControl(AutomationId=target)
-    if not control.Exists(2): control = window.DocumentControl(AutomationId=target)
-    if not control.Exists(2): raise RuntimeError(f"target not found: {target}")
-    control.Click(); control.SetFocus()
+    if target == "omnibox":
+        control = window.EditControl(Compare=_is_omnibox)
+    else:
+        # The HTML id is exposed as AutomationId, including for non-Edit controls.
+        control = window.Control(AutomationId=target)
+    if not control.Exists(5):
+        # PLACEHOLDER COPY (1476)
+        raise RuntimeError(f"target not found: {target}")
 
-def _read_target(_target):
-    control = auto.GetFocusedControl()
-    try: return control.GetValuePattern().Value or ""
-    except Exception: return getattr(control, "Name", "") or ""
+    if auto.GetForegroundWindow() != hwnd:
+        auto.SetForegroundWindow(hwnd)
+        # PLACEHOLDER COPY (1476)
+        _wait_for(
+            lambda: auto.GetForegroundWindow() == hwnd, 2,
+            "probe browser did not come to the foreground",
+        )
+    if target == "omnibox":
+        _ensure_hotkey_up()
+        auto.SendKeys("{Ctrl}l")
+    else:
+        control.SetFocus()
+    # PLACEHOLDER COPY (1476)
+    _wait_for(
+        lambda: _target_has_focus(hwnd, control), 2,
+        f"target did not receive keyboard focus: {target}",
+    )
+    return control
+
+
+def _read_target(control):
+    value = control.GetPattern(auto.PatternId.ValuePattern)
+    if value is not None:
+        return value.Value
+    text = control.GetPattern(auto.PatternId.TextPattern)
+    if text is not None:
+        return text.DocumentRange.GetText(-1)
+    # PLACEHOLDER COPY (1476)
+    raise RuntimeError("target does not expose a readable text value")
+
+
+def _measure_rep(browser_process, hwnd, target, name, deliver):
+    _ensure_hotkey_up()
+    if browser_process.poll() is not None:
+        # PLACEHOLDER COPY (1476)
+        raise RuntimeError("probe browser exited before target setup")
+    control = _focus_target(hwnd, target)
+
+    def ready():
+        return (
+            browser_process.poll() is None and not hold_hotkey_down()
+            and _target_has_focus(hwnd, control)
+        )
+
+    # PLACEHOLDER COPY (1476)
+    if not ready():
+        raise RuntimeError(f"target lost keyboard focus before clearing: {target}")
+    auto.SendKeys("{Ctrl}a{Delete}")
+    # PLACEHOLDER COPY (1476)
+    _wait_for(
+        lambda: ready() and _read_target(control) == "", 2,
+        f"target did not clear or retain focus: {target}",
+    )
+
+    if name == "prod_paste_with_preservation":
+        deliver(before_paste=ready)
+    else:
+        deliver()
+    # PLACEHOLDER COPY (1476)
+    if not _target_has_focus(hwnd, control):
+        raise RuntimeError(f"target lost keyboard focus during delivery: {target}")
+    return _read_target(control)
 
 def _run_matrix(browser, targets, strats, reps, quiet=False):
     find_window = _window_lookup()
@@ -187,7 +274,7 @@ def _run_matrix(browser, targets, strats, reps, quiet=False):
                         for rep in range(reps):
                             started = time.perf_counter()
                             try:
-                                _ensure_hotkey_up(); _focus_target(hwnd, target); table[name](); got = _read_target(target)
+                                got = _measure_rep(browser_process, hwnd, target, name, table[name])
                                 verdict, error = summarize(got), None
                             except Exception as exc: got, verdict, error = "", "FAIL", repr(exc)
                             row = {"target": target, "strategy": name, "rep": rep, "ms": round((time.perf_counter()-started)*1000, 1), "got": got, "verdict": verdict}

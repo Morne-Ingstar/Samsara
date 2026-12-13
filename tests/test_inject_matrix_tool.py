@@ -143,6 +143,135 @@ def test_window_lookup_rejects_a_match_if_the_browser_has_exited(probe_process):
     lookup.assert_called_once_with(42)
 
 
+@pytest.fixture
+def desktop(monkeypatch):
+    state = SimpleNamespace(
+        hwnd=123, foreground=999, focused=object(), value="old text", now=0,
+        exists=True, activate=True, focus=True, clear=True, clear_pending=False,
+    )
+    control = Mock()
+    control.AcceleratorKey = "Ctrl+L"
+    control.Name = "Localized address bar"
+    control.Exists.side_effect = lambda timeout: state.exists
+
+    def focus_control():
+        if state.focus:
+            state.focused = control
+
+    control.SetFocus.side_effect = focus_control
+    control.GetPattern.side_effect = lambda pattern: SimpleNamespace(Value=state.value)
+
+    def find_edit(*, Compare):
+        assert Compare(control, 1)
+        return control
+
+    window = SimpleNamespace(EditControl=Mock(side_effect=find_edit), Control=Mock(return_value=control))
+
+    def activate_window(hwnd):
+        assert hwnd == state.hwnd
+        if state.activate:
+            state.foreground = hwnd
+
+    def send_keys(keys):
+        assert state.foreground == state.hwnd
+        if keys == "{Ctrl}l":
+            focus_control()
+        else:
+            assert keys == "{Ctrl}a{Delete}"
+            assert state.focused is control
+            state.clear_pending = state.clear
+
+    def sleep(seconds):
+        state.now += seconds
+        if state.clear_pending:
+            state.value = ""
+            state.clear_pending = False
+
+    auto = SimpleNamespace(
+        ControlFromHandle=Mock(return_value=window),
+        ControlsAreSame=lambda first, second: first is second,
+        GetForegroundWindow=lambda: state.foreground,
+        GetFocusedControl=lambda: state.focused,
+        SetForegroundWindow=Mock(side_effect=activate_window),
+        SendKeys=Mock(side_effect=send_keys),
+        PatternId=SimpleNamespace(ValuePattern="value", TextPattern="text"),
+    )
+    clock = SimpleNamespace(monotonic=lambda: state.now, sleep=sleep)
+    monkeypatch.setattr(inject_matrix, "auto", auto)
+    monkeypatch.setattr(inject_matrix, "hold_hotkey_down", lambda: False)
+    monkeypatch.setattr(inject_matrix, "time", clock)
+    return state, auto, window, control
+
+
+@pytest.mark.parametrize("target", inject_matrix.TARGETS)
+def test_each_rep_clears_the_owned_target_before_pasting(desktop, probe_process, target):
+    state, auto, window, control = desktop
+
+    def deliver(*, before_paste):
+        assert before_paste()
+        assert state.value == ""
+        state.value += inject_matrix.TEXT
+
+    for _ in range(2):
+        got = inject_matrix._measure_rep(
+            probe_process, state.hwnd, target, "prod_paste_with_preservation", deliver
+        )
+        assert got == inject_matrix.TEXT
+    assert auto.ControlFromHandle.call_args_list == [call(state.hwnd)] * 2
+    auto.SetForegroundWindow.assert_called_once_with(state.hwnd)
+    assert control.Exists.call_args_list == [call(5)] * 2
+    clear = call("{Ctrl}a{Delete}")
+    if target == "omnibox":
+        assert auto.SendKeys.call_args_list == [call("{Ctrl}l"), clear] * 2
+        assert window.EditControl.call_count == 2
+        window.Control.assert_not_called()
+    else:
+        assert auto.SendKeys.call_args_list == [clear] * 2
+        assert window.Control.call_args_list == [call(AutomationId=target)] * 2
+        window.EditControl.assert_not_called()
+
+
+@pytest.mark.parametrize(("flag", "error", "keys"), [
+    ("exists", "target not found: omnibox", []),
+    ("activate", "probe browser did not come to the foreground", []),
+    ("focus", "target did not receive keyboard focus: omnibox", [call("{Ctrl}l")]),
+    ("clear", "target did not clear or retain focus: omnibox", [call("{Ctrl}l"), call("{Ctrl}a{Delete}")]),
+])
+def test_failed_setup_prevents_delivery(desktop, probe_process, flag, error, keys):
+    state, auto, _, _ = desktop
+    setattr(state, flag, False)
+    deliver = Mock()
+
+    with pytest.raises(RuntimeError, match=error):
+        inject_matrix._measure_rep(probe_process, state.hwnd, "omnibox", "prod_paste_with_preservation", deliver)
+
+    deliver.assert_not_called()
+    assert auto.SendKeys.call_args_list == keys
+
+
+def test_paste_guard_rejects_focus_switch_during_clipboard_preparation(desktop, probe_process):
+    state, _, _, _ = desktop
+
+    def deliver(*, before_paste):
+        state.focused = object()
+        assert not before_paste()
+
+    with pytest.raises(RuntimeError, match="target lost keyboard focus during delivery: ce"):
+        inject_matrix._measure_rep(probe_process, state.hwnd, "ce", "prod_paste_with_preservation", deliver)
+
+
+def test_text_pattern_readback_preserves_every_character(desktop):
+    _, _, _, control = desktop
+    text = Mock(return_value=inject_matrix.TEXT + " ")
+    control.GetPattern.side_effect = [None, SimpleNamespace(DocumentRange=SimpleNamespace(GetText=text))]
+
+    got = inject_matrix._read_target(control)
+
+    text.assert_called_once_with(-1)
+    assert got == inject_matrix.TEXT + " "
+    assert inject_matrix.summarize(got) == "FAIL"
+
+
 @pytest.mark.parametrize("window_appears", [True, False], ids=["success", "timeout"])
 def test_run_matrix_isolates_and_cleans_up_only_its_browser(
     monkeypatch, window_apis, probe_process, window_appears
@@ -161,11 +290,10 @@ def test_run_matrix_isolates_and_cleans_up_only_its_browser(
     monkeypatch.setattr(inject_matrix.psutil, "process_iter", list_processes)
     monkeypatch.setattr(inject_matrix.psutil, "Process", process_by_pid)
     monkeypatch.setattr(inject_matrix.psutil, "wait_procs", wait_for_children)
-    focus = Mock()
+    measure = Mock(return_value=inject_matrix.TEXT)
     deliver = Mock()
     strategy = "prod_paste_with_preservation"
-    monkeypatch.setattr(inject_matrix, "_focus_target", focus)
-    monkeypatch.setattr(inject_matrix, "_read_target", Mock(return_value=inject_matrix.TEXT))
+    monkeypatch.setattr(inject_matrix, "_measure_rep", measure)
     monkeypatch.setattr(inject_matrix, "build_strategy_table", lambda: {strategy: deliver})
     win32gui, _ = window_apis
     win32gui.FindWindow.return_value = 123 if window_appears else 0
@@ -184,22 +312,23 @@ def test_run_matrix_isolates_and_cleans_up_only_its_browser(
         profile.mkdir()
         page = profile.parent / "inject_matrix_probe.html"
         assert args[-1] == page.as_uri()
-        assert "<title>inject_matrix_probe</title>" in page.read_text(encoding="utf-8")
+        html = page.read_text(encoding="utf-8")
+        assert "<title>inject_matrix_probe</title>" in html
+        assert "<div id=ce contenteditable=true></div>" in html
+        assert "<div id=cetb contenteditable=true role=textbox></div>" in html
         profile_paths.append(profile.parent)
         return probe_process
 
     monkeypatch.setattr(inject_matrix.subprocess, "Popen", launch)
 
     if window_appears:
-        rows = inject_matrix._run_matrix("brave.exe", ("omnibox",), (strategy,), 1, quiet=True)
-        assert [row["verdict"] for row in rows] == ["PASS"]
-        focus.assert_called_once_with(123, "omnibox")
-        deliver.assert_called_once_with()
+        rows = inject_matrix._run_matrix("brave.exe", ("omnibox",), (strategy,), 2, quiet=True)
+        assert [(row["rep"], row["verdict"]) for row in rows] == [(0, "PASS"), (1, "PASS")]
+        assert measure.call_args_list == [call(probe_process, 123, "omnibox", strategy, deliver)] * 2
     else:
         with pytest.raises(RuntimeError, match="^probe browser window did not appear$"):
             inject_matrix._run_matrix("brave.exe", ("omnibox",), (strategy,), 1, quiet=True)
-        focus.assert_not_called()
-        deliver.assert_not_called()
+        measure.assert_not_called()
 
     assert len(profile_paths) == 1
     assert not profile_paths[0].exists()
