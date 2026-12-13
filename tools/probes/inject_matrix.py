@@ -3,11 +3,14 @@ from __future__ import annotations
 import argparse, ctypes, json, os, subprocess, sys, time
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import psutil, pyperclip, uiautomation as auto
 from samsara.clipboard import paste_with_preservation, type_text_unicode
 
 TEXT = "Will the Witcher 3 Remastered include the DLCs?"
 TARGETS = ("omnibox", "textarea", "ce", "cetb")
+PROBE_TITLE = "inject_matrix_probe"
+BROWSER_WINDOW_CLASS = "Chrome_WidgetWin_1"
 VK_CONTROL, VK_SHIFT = 0x11, 0x10
 user32 = ctypes.windll.user32
 _BROWSER_CANDIDATES = {
@@ -62,11 +65,23 @@ def hold_hotkey_down(get_state=None) -> bool:
 def _ensure_hotkey_up():
     if hold_hotkey_down(): raise SystemExit("aborted: Ctrl+Shift hold hotkey is physically down")
 
-def _close_probe_windows():
-    for proc in psutil.process_iter(["cmdline"]):
+def _close_probe_browser(browser_process):
+    if browser_process.poll() is not None:
+        return
+    try:
+        children = psutil.Process(browser_process.pid).children(recursive=True)
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        children = []
+
+    # Stop the launched process before its children so it cannot replace them.
+    browser_process.kill()
+    for child in children:
         try:
-            if "inject_matrix_probe" in " ".join(proc.info.get("cmdline") or []): proc.kill()
-        except (psutil.NoSuchProcess, psutil.AccessDenied): pass
+            child.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    browser_process.wait(timeout=5)
+    psutil.wait_procs(children, timeout=5)
 
 def _write_probe_page(path: Path):
     path.write_text("""<!doctype html><title>inject_matrix_probe</title>
@@ -79,27 +94,57 @@ class _WindowLookupUnavailable(RuntimeError):
 
 
 def _window_lookup():
-    find_window = getattr(auto, "FindWindow", None)
-    if callable(find_window):
-        return find_window
     try:
-        from win32gui import FindWindow
-    except ImportError:
-        FindWindow = None
-    if callable(FindWindow):
-        return FindWindow
-    # PLACEHOLDER COPY (1470)
-    raise _WindowLookupUnavailable(
-        "probe browser window lookup unavailable: uiautomation.FindWindow and "
-        "win32gui.FindWindow are missing"
-    )
+        from pywintypes import error as WindowError
+        from win32gui import EnumWindows, FindWindow, GetClassName, GetWindowText, IsWindowVisible
+        from win32process import GetWindowThreadProcessId
+    except ImportError as exc:
+        # PLACEHOLDER COPY (1470b)
+        raise _WindowLookupUnavailable(
+            "probe browser window lookup unavailable: Win32 window APIs are missing"
+        ) from exc
+
+    find_exact = getattr(auto, "FindWindow", None)
+    if not callable(find_exact):
+        find_exact = FindWindow
+
+    def find_owned_window(browser_pid):
+        def is_owned(hwnd):
+            return GetWindowThreadProcessId(hwnd)[1] == browser_pid and IsWindowVisible(hwnd)
+
+        exact = find_exact(BROWSER_WINDOW_CLASS, PROBE_TITLE)
+        if exact:
+            try:
+                if is_owned(exact):
+                    return exact
+            except WindowError:
+                pass  # The window may have closed since FindWindow.
+
+        match = None
+
+        def visit(hwnd, _):
+            nonlocal match
+            try:
+                if match is None and is_owned(hwnd) and GetClassName(hwnd) == BROWSER_WINDOW_CLASS:
+                    title = GetWindowText(hwnd)
+                    if title == PROBE_TITLE or title.startswith(PROBE_TITLE + " - "):
+                        match = hwnd
+            except WindowError:
+                pass  # A window may close during enumeration.
+            return True
+
+        EnumWindows(visit, None)
+        return match
+
+    return find_owned_window
 
 
-def _find_window(find_window):
+def _find_window(find_window, browser_process):
     deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
-        hwnd = find_window("Chrome_WidgetWin_1", "inject_matrix_probe")
-        if hwnd: return hwnd
+    while time.monotonic() < deadline and browser_process.poll() is None:
+        hwnd = find_window(browser_process.pid)
+        if hwnd and browser_process.poll() is None:
+            return hwnd
         time.sleep(.25)
     raise RuntimeError("probe browser window did not appear")
 
@@ -118,31 +163,41 @@ def _read_target(_target):
 
 def _run_matrix(browser, targets, strats, reps, quiet=False):
     find_window = _window_lookup()
-    saved_clipboard = pyperclip.paste(); page = Path(__file__).with_name("inject_matrix_probe.html")
-    results, hwnd = [], None
+    saved_clipboard = pyperclip.paste()
+    results = []
     try:
-        _ensure_hotkey_up(); _close_probe_windows(); _write_probe_page(page)
-        subprocess.Popen([browser, "--new-window", page.as_uri()]); hwnd = _find_window(find_window)
-        table = build_strategy_table()
-        for target in targets:
-            for name in strats:
-                for rep in range(reps):
-                    started = time.perf_counter()
-                    try:
-                        _ensure_hotkey_up(); _focus_target(hwnd, target); table[name](); got = _read_target(target)
-                        verdict, error = summarize(got), None
-                    except Exception as exc: got, verdict, error = "", "FAIL", repr(exc)
-                    row = {"target": target, "strategy": name, "rep": rep, "ms": round((time.perf_counter()-started)*1000, 1), "got": got, "verdict": verdict}
-                    if error: row["error"] = error
-                    results.append(row)
-                    if not quiet: print(f"{target:8} {name:35} {verdict}")
+        _ensure_hotkey_up()
+        with TemporaryDirectory(prefix=PROBE_TITLE + "_") as temp_dir:
+            root = Path(temp_dir)
+            page = root / f"{PROBE_TITLE}.html"
+            _write_probe_page(page)
+            browser_process = subprocess.Popen([
+                browser,
+                f"--user-data-dir={root / 'profile'}",
+                "--new-window",
+                "--no-first-run",
+                "--no-default-browser-check",
+                page.as_uri(),
+            ])
+            try:
+                hwnd = _find_window(find_window, browser_process)
+                table = build_strategy_table()
+                for target in targets:
+                    for name in strats:
+                        for rep in range(reps):
+                            started = time.perf_counter()
+                            try:
+                                _ensure_hotkey_up(); _focus_target(hwnd, target); table[name](); got = _read_target(target)
+                                verdict, error = summarize(got), None
+                            except Exception as exc: got, verdict, error = "", "FAIL", repr(exc)
+                            row = {"target": target, "strategy": name, "rep": rep, "ms": round((time.perf_counter()-started)*1000, 1), "got": got, "verdict": verdict}
+                            if error: row["error"] = error
+                            results.append(row)
+                            if not quiet: print(f"{target:8} {name:35} {verdict}")
+            finally:
+                _close_probe_browser(browser_process)
     finally:
         pyperclip.copy(saved_clipboard)
-        if hwnd:
-            try: auto.ControlFromHandle(hwnd).Close()
-            except Exception: pass
-        try: page.unlink()
-        except FileNotFoundError: pass
     return results
 
 def _result_path(gate, label):

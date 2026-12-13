@@ -51,17 +51,38 @@ def test_hold_hotkey_abort_detects_ctrl(monkeypatch):
     assert inject_matrix.hold_hotkey_down()
 
 
-def test_window_lookup_without_uiautomation_findwindow(monkeypatch):
+@pytest.fixture
+def window_apis(monkeypatch):
+    win32gui = ModuleType("win32gui")
+    win32gui.FindWindow = Mock(return_value=0)
+    win32gui.EnumWindows = Mock()
+    win32gui.GetClassName = Mock(return_value="Chrome_WidgetWin_1")
+    win32gui.GetWindowText = Mock()
+    win32gui.IsWindowVisible = Mock(return_value=True)
+    win32process = ModuleType("win32process")
+    win32process.GetWindowThreadProcessId = Mock(return_value=(1, 42))
+    monkeypatch.setitem(sys.modules, "win32gui", win32gui)
+    monkeypatch.setitem(sys.modules, "win32process", win32process)
+    return win32gui, win32process
+
+
+@pytest.fixture
+def probe_process():
+    process = Mock(pid=42)
+    process.poll.return_value = None
+    return process
+
+
+def test_window_lookup_without_uiautomation_findwindow(monkeypatch, window_apis, probe_process):
     uiautomation_2_0_29 = ModuleType("uiautomation")
     uiautomation_2_0_29.ControlFromHandle = Mock()
     monkeypatch.setattr(inject_matrix, "auto", uiautomation_2_0_29)
-    win32gui = ModuleType("win32gui")
-    win32gui.FindWindow = Mock(side_effect=[0, 123])
-    monkeypatch.setitem(sys.modules, "win32gui", win32gui)
+    win32gui, _ = window_apis
+    win32gui.FindWindow.side_effect = [0, 123]
     clock = SimpleNamespace(monotonic=lambda: 0, sleep=Mock())
     monkeypatch.setattr(inject_matrix, "time", clock)
 
-    assert inject_matrix._find_window(inject_matrix._window_lookup()) == 123
+    assert inject_matrix._find_window(inject_matrix._window_lookup(), probe_process) == 123
     assert win32gui.FindWindow.call_args_list == [
         call("Chrome_WidgetWin_1", "inject_matrix_probe"),
         call("Chrome_WidgetWin_1", "inject_matrix_probe"),
@@ -69,27 +90,128 @@ def test_window_lookup_without_uiautomation_findwindow(monkeypatch):
     clock.sleep.assert_called_once_with(0.25)
 
 
-def test_window_lookup_prefers_legacy_findwindow(monkeypatch):
+def test_window_lookup_prefers_legacy_findwindow(monkeypatch, window_apis, probe_process):
     legacy = Mock(return_value=123)
-    win32gui = ModuleType("win32gui")
-    win32gui.FindWindow = Mock()
+    win32gui, _ = window_apis
     monkeypatch.setattr(inject_matrix.auto, "FindWindow", legacy, raising=False)
-    monkeypatch.setitem(sys.modules, "win32gui", win32gui)
 
-    assert inject_matrix._find_window(inject_matrix._window_lookup()) == 123
+    assert inject_matrix._find_window(inject_matrix._window_lookup(), probe_process) == 123
     legacy.assert_called_once_with("Chrome_WidgetWin_1", "inject_matrix_probe")
     win32gui.FindWindow.assert_not_called()
 
 
-def test_window_lookup_stops_at_existing_deadline(monkeypatch):
+def test_window_lookup_stops_at_existing_deadline(monkeypatch, probe_process):
     clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 14.75, 15]), sleep=Mock())
     monkeypatch.setattr(inject_matrix, "time", clock)
     lookup = Mock(return_value=0)
 
     with pytest.raises(RuntimeError, match="^probe browser window did not appear$"):
-        inject_matrix._find_window(lookup)
-    assert lookup.call_count == 2
+        inject_matrix._find_window(lookup, probe_process)
+    assert lookup.call_args_list == [call(42), call(42)]
     assert clock.sleep.call_args_list == [call(0.25), call(0.25)]
+
+
+def test_window_lookup_accepts_browser_suffix_only_for_the_launched_process(window_apis):
+    win32gui, win32process = window_apis
+    owner_exact, owner_suffix, probe_other, probe_window = 10, 20, 30, 40
+    win32gui.FindWindow.return_value = owner_exact
+    win32process.GetWindowThreadProcessId.side_effect = (
+        lambda hwnd: (1, 99 if hwnd in (owner_exact, owner_suffix) else 42)
+    )
+    win32gui.GetWindowText.side_effect = {
+        probe_other: "inject_matrix_probe_other - Brave",
+        probe_window: "inject_matrix_probe - Brave",
+    }.__getitem__
+
+    def enum_windows(visit, context):
+        for hwnd in (owner_exact, owner_suffix, probe_other, probe_window):
+            visit(hwnd, context)
+
+    win32gui.EnumWindows.side_effect = enum_windows
+
+    assert inject_matrix._window_lookup()(42) == probe_window
+    assert win32gui.GetWindowText.call_args_list == [call(probe_other), call(probe_window)]
+
+
+def test_window_lookup_rejects_a_match_if_the_browser_has_exited(probe_process):
+    probe_process.poll.side_effect = [None, 0, 0]
+    lookup = Mock(return_value=123)
+
+    with pytest.raises(RuntimeError, match="^probe browser window did not appear$"):
+        inject_matrix._find_window(lookup, probe_process)
+
+    lookup.assert_called_once_with(42)
+
+
+@pytest.mark.parametrize("window_appears", [True, False], ids=["success", "timeout"])
+def test_run_matrix_isolates_and_cleans_up_only_its_browser(
+    monkeypatch, window_apis, probe_process, window_appears
+):
+    clipboard = Mock()
+    clipboard.paste.return_value = "saved"
+    child = Mock(pid=43)
+    owner = Mock(pid=99, info={"cmdline": ["brave.exe", "inject_matrix_probe"]})
+    list_processes = Mock(return_value=[owner])
+    parent = Mock()
+    parent.children.return_value = [child]
+    process_by_pid = Mock(side_effect={42: parent, 99: owner}.__getitem__)
+    wait_for_children = Mock()
+    monkeypatch.setattr(inject_matrix, "pyperclip", clipboard)
+    monkeypatch.setattr(inject_matrix, "_ensure_hotkey_up", Mock())
+    monkeypatch.setattr(inject_matrix.psutil, "process_iter", list_processes)
+    monkeypatch.setattr(inject_matrix.psutil, "Process", process_by_pid)
+    monkeypatch.setattr(inject_matrix.psutil, "wait_procs", wait_for_children)
+    focus = Mock()
+    deliver = Mock()
+    strategy = "prod_paste_with_preservation"
+    monkeypatch.setattr(inject_matrix, "_focus_target", focus)
+    monkeypatch.setattr(inject_matrix, "_read_target", Mock(return_value=inject_matrix.TEXT))
+    monkeypatch.setattr(inject_matrix, "build_strategy_table", lambda: {strategy: deliver})
+    win32gui, _ = window_apis
+    win32gui.FindWindow.return_value = 123 if window_appears else 0
+    clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 15]), sleep=Mock(), perf_counter=lambda: 0)
+    monkeypatch.setattr(inject_matrix, "time", clock)
+    profile_paths = []
+
+    def launch(args):
+        assert args[0] == "brave.exe"
+        assert set(args[2:-1]) == {"--new-window", "--no-first-run", "--no-default-browser-check"}
+        switch, profile_path = args[1].split("=", 1)
+        assert switch == "--user-data-dir"
+        profile = Path(profile_path)
+        assert profile.parent.name.startswith("inject_matrix_probe_")
+        assert not profile.exists()
+        profile.mkdir()
+        page = profile.parent / "inject_matrix_probe.html"
+        assert args[-1] == page.as_uri()
+        assert "<title>inject_matrix_probe</title>" in page.read_text(encoding="utf-8")
+        profile_paths.append(profile.parent)
+        return probe_process
+
+    monkeypatch.setattr(inject_matrix.subprocess, "Popen", launch)
+
+    if window_appears:
+        rows = inject_matrix._run_matrix("brave.exe", ("omnibox",), (strategy,), 1, quiet=True)
+        assert [row["verdict"] for row in rows] == ["PASS"]
+        focus.assert_called_once_with(123, "omnibox")
+        deliver.assert_called_once_with()
+    else:
+        with pytest.raises(RuntimeError, match="^probe browser window did not appear$"):
+            inject_matrix._run_matrix("brave.exe", ("omnibox",), (strategy,), 1, quiet=True)
+        focus.assert_not_called()
+        deliver.assert_not_called()
+
+    assert len(profile_paths) == 1
+    assert not profile_paths[0].exists()
+    probe_process.kill.assert_called_once_with()
+    probe_process.wait.assert_called_once_with(timeout=5)
+    process_by_pid.assert_called_once_with(42)
+    parent.children.assert_called_once_with(recursive=True)
+    child.kill.assert_called_once_with()
+    wait_for_children.assert_called_once_with([child], timeout=5)
+    list_processes.assert_not_called()
+    owner.kill.assert_not_called()
+    clipboard.copy.assert_called_once_with("saved")
 
 
 @pytest.mark.parametrize("argv", [[], ["--gate"]], ids=["manual", "gate"])
@@ -103,10 +225,8 @@ def test_missing_window_apis_fail_plainly_before_browser_launch(monkeypatch, cap
     monkeypatch.setattr(inject_matrix.subprocess, "Popen", browser_launch)
 
     assert inject_matrix.main(argv) == 1
-    message = (
-        "probe browser window lookup unavailable: uiautomation.FindWindow and "
-        "win32gui.FindWindow are missing"
-    )
+    # 1470b: PID validation and suffix matching require the Win32 APIs.
+    message = "probe browser window lookup unavailable: Win32 window APIs are missing"
     if argv:
         assert capsys.readouterr() == (f"INJECT_MATRIX_GATE FAIL ({message})\n", "")
     else:
