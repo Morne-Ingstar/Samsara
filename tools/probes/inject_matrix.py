@@ -11,7 +11,6 @@ from samsara.clipboard import paste_with_preservation, type_text_unicode
 TEXT = "Will the Witcher 3 Remastered include the DLCs?"
 TARGETS = ("omnibox", "textarea", "ce", "cetb")
 _CONTENTEDITABLE_TARGETS = {"ce", "cetb"}
-_ZERO_WIDTH_CHARACTERS = str.maketrans("", "", "\u200b\u200c\u200d\u2060\ufeff")
 PROBE_TITLE = "inject_matrix_probe"
 BROWSER_WINDOW_CLASS = "Chrome_WidgetWin_1"
 VK_CONTROL, VK_SHIFT = 0x11, 0x10
@@ -87,21 +86,47 @@ def _close_probe_browser(browser_process):
     psutil.wait_procs(children, timeout=5)
 
 def _write_probe_page(path: Path):
-    path.write_text("""<!doctype html><title>inject_matrix_probe</title>
+    path.write_text(r"""<!doctype html><title>inject_matrix_probe</title>
 <style>[contenteditable] { min-height: 1.5em; border: 1px solid; }</style>
 <textarea id=textarea></textarea>
 <div id=ce contenteditable=true></div>
 <div id=cetb contenteditable=true role=textbox></div>
 <script>
+const probeTitle = document.title;
+let resetCount = 0;
+
+function reportEditorState() {
+    const editor = document.activeElement;
+    const prefix = probeTitle + ' - editor:' + resetCount + ':';
+    if (!document.hasFocus() || !editor?.matches('[contenteditable]')) {
+        document.title = prefix + ':blurred';
+        return;
+    }
+    const children = editor.children;
+    const onlyPlaceholder = children.length === 0 ||
+        (children.length === 1 && children[0].tagName === 'BR');
+    const blankText = editor.textContent.replace(/[\s\u200b\u200c\u200d\u2060\ufeff]/g, '') === '';
+    document.title = prefix + editor.id + ':' +
+        (onlyPlaceholder && blankText ? 'empty' : 'filled');
+}
+
 for (const editor of document.querySelectorAll('[contenteditable]')) {
     editor.addEventListener('keydown', (event) => {
         if (event.key !== 'F2' || document.activeElement !== editor) return;
         event.preventDefault();
+        editor.focus();
         editor.replaceChildren();
         editor.focus();
         window.getSelection().collapse(editor, 0);
+        resetCount++;
+        reportEditorState();
     });
+    editor.addEventListener('input', reportEditorState);
 }
+document.addEventListener('focusin', reportEditorState);
+document.addEventListener('focusout', reportEditorState);
+window.addEventListener('focus', reportEditorState);
+window.addEventListener('blur', reportEditorState);
 </script>""", encoding="utf-8")
 
 class _WindowLookupUnavailable(RuntimeError):
@@ -300,12 +325,18 @@ def _read_target(control):
     raise RuntimeError("target does not expose a readable text value")
 
 
-def _target_is_empty(control, contenteditable):
-    value = _read_target(control)
-    if contenteditable:
-        # UIA can expose an empty editing host's placeholder <br> as a line break.
-        value = value.translate(_ZERO_WIDTH_CHARACTERS).strip()
-    return value == ""
+def _editor_state(hwnd):
+    from win32gui import GetWindowText
+
+    # The owned page reports DOM state without depending on the editor's UIA role.
+    parts = GetWindowText(hwnd).split(" - ", 2)
+    if len(parts) >= 2 and parts[0] == PROBE_TITLE:
+        marker, _, state = parts[1].partition(":")
+        fields = state.split(":")
+        if marker == "editor" and len(fields) == 3 and fields[0].isascii() and fields[0].isdigit():
+            reset, editor, contents = fields
+            return int(reset), editor, contents
+    return 0, None, None
 
 
 def _measure_rep(browser_process, hwnd, target, name, deliver):
@@ -314,22 +345,41 @@ def _measure_rep(browser_process, hwnd, target, name, deliver):
         # PLACEHOLDER COPY (1476)
         raise RuntimeError("probe browser exited before target setup")
     control = _focus_target(browser_process, hwnd, target)
+    contenteditable = target in _CONTENTEDITABLE_TARGETS
+
+    def focused():
+        if not contenteditable:
+            return _target_has_focus(hwnd, control)
+        return (
+            auto.GetForegroundWindow() == hwnd and _editor_state(hwnd)[1] == target
+            and auto.GetForegroundWindow() == hwnd
+        )
 
     def ready():
         return (
             browser_process.poll() is None and not hold_hotkey_down()
-            and _target_has_focus(hwnd, control)
+            and focused()
         )
 
+    if contenteditable:
+        previous_reset = _editor_state(hwnd)[0]
+
+        def cleared():
+            reset, editor, state = _editor_state(hwnd)
+            return reset > previous_reset and editor == target and state == "empty" and ready()
+
+    else:
+        def cleared():
+            return ready() and _read_target(control) == ""
+
     # PLACEHOLDER COPY (1476)
-    if not ready():
+    if browser_process.poll() is not None or hold_hotkey_down() or not _target_has_focus(hwnd, control):
         raise RuntimeError(f"target lost keyboard focus before clearing: {target}")
-    contenteditable = target in _CONTENTEDITABLE_TARGETS
-    # F2 invokes the probe page's reset handler on the focused editing host.
     auto.SendKeys("{F2}" if contenteditable else "{Ctrl}a{Delete}")
+
     # PLACEHOLDER COPY (1476)
     _wait_for(
-        lambda: ready() and _target_is_empty(control, contenteditable), 2,
+        cleared, 2,
         f"target did not clear or retain focus: {target}",
     )
 
@@ -338,7 +388,7 @@ def _measure_rep(browser_process, hwnd, target, name, deliver):
     else:
         deliver()
     # PLACEHOLDER COPY (1476)
-    if not _target_has_focus(hwnd, control):
+    if not focused():
         raise RuntimeError(f"target lost keyboard focus during delivery: {target}")
     return _read_target(control)
 

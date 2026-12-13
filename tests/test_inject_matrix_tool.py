@@ -173,6 +173,8 @@ def desktop(monkeypatch, window_apis):
         exists=True, activate=True, focus=True, clear=True, clear_pending=False,
         cleared_value="", blur_on_clear=False,
         iconic=False, restore_pending=False, activation_pending=False,
+        editor=None, resets=0, page_empty=False, page_empty_after_reset=True,
+        drop_uia_focus_on_clear=False, uia_focused=None,
     )
     win32gui, _ = window_apis
     win32gui.IsIconic.side_effect = lambda hwnd: state.iconic
@@ -192,7 +194,18 @@ def desktop(monkeypatch, window_apis):
         assert Compare(control, 1)
         return control
 
-    window = SimpleNamespace(EditControl=Mock(side_effect=find_edit), Control=Mock(return_value=control))
+    def find_control(*, AutomationId):
+        state.editor = AutomationId
+        return control
+
+    def window_title(hwnd):
+        assert hwnd == state.hwnd
+        editor = state.editor if state.focused is control else ""
+        contents = "empty" if state.page_empty else "filled"
+        return f"inject_matrix_probe - editor:{state.resets}:{editor}:{contents} - Brave"
+
+    win32gui.GetWindowText.side_effect = window_title
+    window = SimpleNamespace(EditControl=Mock(side_effect=find_edit), Control=Mock(side_effect=find_control))
 
     def activate_window(hwnd):
         assert hwnd == state.hwnd
@@ -218,15 +231,19 @@ def desktop(monkeypatch, window_apis):
             state.activation_pending = False
         if state.clear_pending:
             state.value = state.cleared_value
+            state.resets += 1
+            state.page_empty = state.page_empty_after_reset
             if state.blur_on_clear:
                 state.focused = object()
+            if state.drop_uia_focus_on_clear:
+                state.uia_focused = object()
             state.clear_pending = False
 
     auto = SimpleNamespace(
         ControlFromHandle=Mock(return_value=window),
         ControlsAreSame=lambda first, second: first is second,
         GetForegroundWindow=lambda: state.foreground,
-        GetFocusedControl=lambda: state.focused,
+        GetFocusedControl=lambda: state.uia_focused or state.focused,
         SetForegroundWindow=Mock(side_effect=activate_window),
         SwitchToThisWindow=Mock(side_effect=activate_window),
         SendKeys=Mock(side_effect=send_keys),
@@ -360,16 +377,17 @@ def test_contenteditable_clear_accepts_placeholder_line_break(desktop, probe_pro
 
 
 @pytest.mark.parametrize("target", ("ce", "cetb"))
-@pytest.mark.parametrize(("cleared_value", "blur_on_clear"), [
-    pytest.param(" \u200b<br>\n", False, id="literal-text-remains"),
-    pytest.param("\r\n", True, id="editor-loses-focus"),
+@pytest.mark.parametrize(("cleared_value", "blur_on_clear", "page_empty"), [
+    pytest.param(" \u200b<br>\n", False, False, id="literal-text-remains"),
+    pytest.param("\r\n", True, True, id="editor-loses-focus"),
 ])
 def test_contenteditable_clear_requires_empty_and_focused(
-    desktop, probe_process, target, cleared_value, blur_on_clear
+    desktop, probe_process, target, cleared_value, blur_on_clear, page_empty
 ):
     state, auto, _, _ = desktop
     state.cleared_value = cleared_value
     state.blur_on_clear = blur_on_clear
+    state.page_empty_after_reset = page_empty
     deliver = Mock()
 
     with pytest.raises(RuntimeError, match=f"target did not clear or retain focus: {target}"):
@@ -377,6 +395,36 @@ def test_contenteditable_clear_requires_empty_and_focused(
 
     auto.SendKeys.assert_called_once_with("{F2}")
     deliver.assert_not_called()
+
+
+@pytest.mark.parametrize("target", ("ce", "cetb"))
+def test_contenteditable_requires_fresh_reset_acknowledgment(desktop, probe_process, target):
+    state, auto, _, _ = desktop
+    state.resets = 1
+    state.value = ""
+    state.page_empty = True
+    state.clear = False
+    deliver = Mock()
+
+    with pytest.raises(RuntimeError, match=f"target did not clear or retain focus: {target}"):
+        inject_matrix._measure_rep(probe_process, state.hwnd, target, "prod_paste_with_preservation", deliver)
+
+    auto.SendKeys.assert_called_once_with("{F2}")
+    deliver.assert_not_called()
+
+
+def test_plain_editor_reset_uses_dom_state_when_uia_is_stale(desktop, probe_process):
+    state, _, _, _ = desktop
+    state.cleared_value = "stale UIA readback"
+    state.drop_uia_focus_on_clear = True
+
+    def deliver(*, before_paste):
+        assert before_paste()
+        state.value = inject_matrix.TEXT
+
+    assert inject_matrix._measure_rep(
+        probe_process, state.hwnd, "ce", "prod_paste_with_preservation", deliver
+    ) == inject_matrix.TEXT
 
 
 @pytest.mark.parametrize(("flag", "error", "keys"), [
