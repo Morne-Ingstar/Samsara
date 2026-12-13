@@ -10,6 +10,8 @@ from samsara.clipboard import paste_with_preservation, type_text_unicode
 
 TEXT = "Will the Witcher 3 Remastered include the DLCs?"
 TARGETS = ("omnibox", "textarea", "ce", "cetb")
+_CONTENTEDITABLE_TARGETS = {"ce", "cetb"}
+_ZERO_WIDTH_CHARACTERS = str.maketrans("", "", "\u200b\u200c\u200d\u2060\ufeff")
 PROBE_TITLE = "inject_matrix_probe"
 BROWSER_WINDOW_CLASS = "Chrome_WidgetWin_1"
 VK_CONTROL, VK_SHIFT = 0x11, 0x10
@@ -89,7 +91,18 @@ def _write_probe_page(path: Path):
 <style>[contenteditable] { min-height: 1.5em; border: 1px solid; }</style>
 <textarea id=textarea></textarea>
 <div id=ce contenteditable=true></div>
-<div id=cetb contenteditable=true role=textbox></div>""", encoding="utf-8")
+<div id=cetb contenteditable=true role=textbox></div>
+<script>
+for (const editor of document.querySelectorAll('[contenteditable]')) {
+    editor.addEventListener('keydown', (event) => {
+        if (event.key !== 'F2' || document.activeElement !== editor) return;
+        event.preventDefault();
+        editor.replaceChildren();
+        editor.focus();
+        window.getSelection().collapse(editor, 0);
+    });
+}
+</script>""", encoding="utf-8")
 
 class _WindowLookupUnavailable(RuntimeError):
     pass
@@ -287,6 +300,14 @@ def _read_target(control):
     raise RuntimeError("target does not expose a readable text value")
 
 
+def _target_is_empty(control, contenteditable):
+    value = _read_target(control)
+    if contenteditable:
+        # UIA can expose an empty editing host's placeholder <br> as a line break.
+        value = value.translate(_ZERO_WIDTH_CHARACTERS).strip()
+    return value == ""
+
+
 def _measure_rep(browser_process, hwnd, target, name, deliver):
     _ensure_hotkey_up()
     if browser_process.poll() is not None:
@@ -303,10 +324,12 @@ def _measure_rep(browser_process, hwnd, target, name, deliver):
     # PLACEHOLDER COPY (1476)
     if not ready():
         raise RuntimeError(f"target lost keyboard focus before clearing: {target}")
-    auto.SendKeys("{Ctrl}a{Delete}")
+    contenteditable = target in _CONTENTEDITABLE_TARGETS
+    # F2 invokes the probe page's reset handler on the focused editing host.
+    auto.SendKeys("{F2}" if contenteditable else "{Ctrl}a{Delete}")
     # PLACEHOLDER COPY (1476)
     _wait_for(
-        lambda: ready() and _read_target(control) == "", 2,
+        lambda: ready() and _target_is_empty(control, contenteditable), 2,
         f"target did not clear or retain focus: {target}",
     )
 

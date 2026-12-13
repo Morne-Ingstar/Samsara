@@ -171,6 +171,7 @@ def desktop(monkeypatch, window_apis):
     state = SimpleNamespace(
         hwnd=123, foreground=999, focused=object(), value="old text", now=0,
         exists=True, activate=True, focus=True, clear=True, clear_pending=False,
+        cleared_value="", blur_on_clear=False,
         iconic=False, restore_pending=False, activation_pending=False,
     )
     win32gui, _ = window_apis
@@ -203,7 +204,7 @@ def desktop(monkeypatch, window_apis):
         if keys == "{Ctrl}l":
             focus_control()
         else:
-            assert keys == "{Ctrl}a{Delete}"
+            assert keys in ("{Ctrl}a{Delete}", "{F2}")
             assert state.focused is control
             state.clear_pending = state.clear
 
@@ -216,7 +217,9 @@ def desktop(monkeypatch, window_apis):
             state.foreground = state.hwnd
             state.activation_pending = False
         if state.clear_pending:
-            state.value = ""
+            state.value = state.cleared_value
+            if state.blur_on_clear:
+                state.focused = object()
             state.clear_pending = False
 
     auto = SimpleNamespace(
@@ -320,7 +323,8 @@ def test_each_rep_clears_the_owned_target_before_pasting(desktop, probe_process,
     assert auto.ControlFromHandle.call_args_list == [call(state.hwnd)] * 2
     auto.SetForegroundWindow.assert_called_once_with(state.hwnd)
     assert control.Exists.call_args_list == [call(5)] * 2
-    clear = call("{Ctrl}a{Delete}")
+    # 1476c: the probe page handles F2 on its contenteditable targets.
+    clear = call("{F2}" if target in ("ce", "cetb") else "{Ctrl}a{Delete}")
     if target == "omnibox":
         assert auto.SendKeys.call_args_list == [call("{Ctrl}l"), clear] * 2
         assert window.EditControl.call_count == 2
@@ -329,6 +333,50 @@ def test_each_rep_clears_the_owned_target_before_pasting(desktop, probe_process,
         assert auto.SendKeys.call_args_list == [clear] * 2
         assert window.Control.call_args_list == [call(AutomationId=target)] * 2
         window.EditControl.assert_not_called()
+
+
+@pytest.mark.parametrize("target", ("ce", "cetb"))
+def test_contenteditable_clear_accepts_placeholder_line_break(desktop, probe_process, target):
+    state, auto, _, control = desktop
+    # The UIA text readback of a lone <br> can include a line break and blank markers.
+    state.cleared_value = "\r\n \u200b\ufeff"
+    text_range = SimpleNamespace(GetText=lambda _: state.value)
+    control.GetPattern.side_effect = lambda pattern: (
+        SimpleNamespace(DocumentRange=text_range) if pattern == "text" else None
+    )
+
+    def deliver(*, before_paste):
+        assert before_paste()
+        assert state.value == state.cleared_value
+        state.value = inject_matrix.TEXT + "\u200b"
+
+    got = inject_matrix._measure_rep(
+        probe_process, state.hwnd, target, "prod_paste_with_preservation", deliver
+    )
+
+    auto.SendKeys.assert_called_once_with("{F2}")
+    assert got == inject_matrix.TEXT + "\u200b"
+    assert inject_matrix.summarize(got) == "FAIL"
+
+
+@pytest.mark.parametrize("target", ("ce", "cetb"))
+@pytest.mark.parametrize(("cleared_value", "blur_on_clear"), [
+    pytest.param(" \u200b<br>\n", False, id="literal-text-remains"),
+    pytest.param("\r\n", True, id="editor-loses-focus"),
+])
+def test_contenteditable_clear_requires_empty_and_focused(
+    desktop, probe_process, target, cleared_value, blur_on_clear
+):
+    state, auto, _, _ = desktop
+    state.cleared_value = cleared_value
+    state.blur_on_clear = blur_on_clear
+    deliver = Mock()
+
+    with pytest.raises(RuntimeError, match=f"target did not clear or retain focus: {target}"):
+        inject_matrix._measure_rep(probe_process, state.hwnd, target, "prod_paste_with_preservation", deliver)
+
+    auto.SendKeys.assert_called_once_with("{F2}")
+    deliver.assert_not_called()
 
 
 @pytest.mark.parametrize(("flag", "error", "keys"), [
@@ -424,6 +472,7 @@ def test_run_matrix_isolates_and_cleans_up_only_its_browser(
         assert "<title>inject_matrix_probe</title>" in html
         assert "<div id=ce contenteditable=true></div>" in html
         assert "<div id=cetb contenteditable=true role=textbox></div>" in html
+        assert "event.key !== 'F2'" in html
         profile_paths.append(profile.parent)
         return probe_process
 
