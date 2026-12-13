@@ -150,6 +150,7 @@ INDEX_SUFFIX = ".jsonl"
 #: capture router writes through; see set_category.
 SOURCE_VOICE = "voice"
 SOURCE_TYPED = "typed"
+SOURCE_PHONE = "phone"
 CATEGORY_SPOKEN = "spoken"
 CATEGORY_MANUAL = "manual"
 CATEGORY_ROUTER = "router"
@@ -230,15 +231,13 @@ def _read_index(home=None) -> list:
     return out
 
 
-def _write_index(records, home=None) -> None:
-    """Replace the whole index atomically, under the same lock appends use."""
-    path = index_file(home)
+def _replace_text(path, body) -> None:
+    """Flush a complete copy before replacing the store file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
-    body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
     with _file_lock(path):
         try:
-            with temporary.open("w", encoding="utf-8") as handle:
+            with temporary.open("w", encoding="utf-8", newline="") as handle:
                 handle.write(body)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -248,6 +247,12 @@ def _write_index(records, home=None) -> None:
                 temporary.unlink()
             except FileNotFoundError:
                 pass
+
+
+def _write_index(records, home=None) -> None:
+    """Replace the whole index atomically, under the same lock appends use."""
+    body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
+    _replace_text(index_file(home), body)
 
 
 def _append_index(record, home=None) -> None:
@@ -271,6 +276,13 @@ _MD_ENTRY = re.compile(
 _MD_AUDIO = re.compile(r"^\[audio: (?P<path>.+?)\]$", re.M)
 _MD_VIDEO = re.compile(r"^\[video: (?P<path>.+?)\]$", re.M)
 _MD_PARTIAL = re.compile(r"^\[partial: true\]$", re.M)
+_PHONE_SECTION_START = "<!-- Samsara phone memos -->\n"
+_PHONE_SECTION_END = "<!-- End Samsara phone memos -->\n"
+_PHONE_SECTION = re.compile(
+    r"^" + re.escape(_PHONE_SECTION_START.rstrip("\n")) + r"\r?\n(.*?)"
+    r"^" + re.escape(_PHONE_SECTION_END.rstrip("\n")) + r"\r?\n", re.M | re.S)
+_PHONE_HEADER = re.compile(
+    r"^## ([^\n]+)\n<!-- (phone-[a-f0-9]{64}) (text|audio|video) -->\n", re.M)
 
 
 def parse_markdown(text: str) -> list:
@@ -279,8 +291,9 @@ def parse_markdown(text: str) -> list:
     Used only to rebuild a missing index, so a user upgrading from a build
     that had no index keeps every memo they ever recorded.
     """
+    text = text or ""
     out = []
-    for match in _MD_ENTRY.finditer(text or ""):
+    for match in _MD_ENTRY.finditer(_PHONE_SECTION.sub("", text)):
         body = match.group("body")
         audio = None
         found = _MD_AUDIO.search(body)
@@ -304,6 +317,28 @@ def parse_markdown(text: str) -> list:
             continue
         out.append(_record(body, SOURCE_VOICE, audio=audio, video=video,
                            partial=partial, now=when))
+    for section in _PHONE_SECTION.finditer(text):
+        phone_body = section[1]
+        headers = list(_PHONE_HEADER.finditer(phone_body))
+        for index, header in enumerate(headers):
+            end = headers[index + 1].start() if index + 1 < len(headers) else len(phone_body)
+            body = phone_body[header.end():end].rstrip("\n")
+            partial = header[3] == "audio" and body.endswith("\n[partial: true]")
+            if partial:
+                body = body.removesuffix("\n[partial: true]")
+            media_line = body.rsplit("\n", 1)[-1]
+            audio = _MD_AUDIO.fullmatch(media_line) if header[3] == "audio" else None
+            video = _MD_VIDEO.fullmatch(media_line) if header[3] == "video" else None
+            if audio or video:
+                body = body[:-len(media_line)].rstrip("\n")
+            try:
+                when = datetime.fromisoformat(header[1])
+            except ValueError:
+                continue
+            record = _record(body, SOURCE_PHONE, audio=audio[1] if audio else None,
+                             video=video[1] if video else None, partial=partial, now=when)
+            record.update(id=header[2], at=when.isoformat())
+            out.append(record)
     return out
 
 
@@ -330,6 +365,11 @@ def _record(text, source, audio=None, category=None, category_source=None, now=N
 def load_memos(home=None) -> list:
     """Every memo, newest last. Rebuilds the index from memos.md when the
     index does not exist yet."""
+    with _file_lock(index_file(home)):
+        return _load_memos_locked(home)
+
+
+def _load_memos_locked(home):
     records = _read_index(home)
     # `exists`, not `if records`: an EMPTY index means every memo was
     # deleted, and the markdown fallback below must not resurrect them.
@@ -364,13 +404,70 @@ def add_memo(text, source=SOURCE_VOICE, audio_path=None, home=None,
     """
     if not isinstance(text, str) or not text.strip():
         raise ValueError("memo text must not be empty")
-    _write_markdown(text.strip(), audio_path=audio_path, home=home,
-                    video_path=video_path, partial=partial)
-    record = _record(text.strip(), source, audio=_relative_audio(audio_path, home),
-                     category=category, category_source=category_source,
-                     video=_relative_audio(video_path, home), partial=partial)
-    _append_index(record, home)
+    with _file_lock(index_file(home)):
+        # Seed the index from any legacy markdown before appending the new
+        # record. Otherwise the first local write can hide the legacy rows.
+        if not index_file(home).exists() and memo_file(home).exists():
+            load_memos(home)
+        _write_markdown(text.strip(), audio_path=audio_path, home=home,
+                        video_path=video_path, partial=partial)
+        record = _record(text.strip(), source, audio=_relative_audio(audio_path, home),
+                         category=category, category_source=category_source,
+                         video=_relative_audio(video_path, home), partial=partial)
+        _append_index(record, home)
     return record
+
+
+def phone_record(memo_id, when, text, kind, media):
+    """A phone record retains its clock and references vault media in place."""
+    record = _record(text, SOURCE_PHONE, now=when,
+                     audio=str(media) if kind == "audio" else None,
+                     video=str(media) if kind == "video" else None,
+                     partial=kind == "audio" and not text)
+    record.update(id=memo_id, at=when.isoformat())
+    return record
+
+
+def _dismissed_phone_file(home):
+    return memo_file(home).with_suffix(".phone-dismissed.json")
+
+
+def _dismissed_phone_ids(home):
+    try:
+        return set(json.loads(_dismissed_phone_file(home).read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return set()
+
+
+def merge_phone_memos(incoming, home=None) -> int:
+    """Append new captures and finish partial transcripts in one locked pass."""
+    incoming = list(incoming)
+    if not incoming:
+        return 0
+    with _file_lock(index_file(home)):
+        records = load_memos(home)
+        dismissed = _dismissed_phone_ids(home)
+        by_id = {record["id"]: record for record in records}
+        changed = 0
+        for capture in incoming:
+            memo_id = capture["id"]
+            if memo_id in dismissed:
+                continue
+            current = by_id.get(memo_id)
+            if current is None:
+                by_id[memo_id] = capture
+                records.append(capture)
+            elif current.get("partial") and not capture["partial"]:
+                # An owner edit made while the transcript was pending wins.
+                current["text"] = current["text"] or capture["text"]
+                current["partial"] = False
+            else:
+                continue
+            changed += 1
+        if changed:
+            _write_phone_markdown(records, home)
+            _write_index(records, home)
+        return changed
 
 
 def set_category(memo_id, category, home=None, source=CATEGORY_MANUAL) -> bool:
@@ -382,65 +479,92 @@ def set_category(memo_id, category, home=None, source=CATEGORY_MANUAL) -> bool:
     overwrite a manual one -- being corrected and then re-corrected by a
     model is worse than having no classifier at all.
     """
-    records = load_memos(home)
-    changed = False
-    for record in records:
-        if record.get("id") != memo_id:
-            continue
-        if source == CATEGORY_ROUTER and record.get("category_source") == CATEGORY_MANUAL:
-            return False
-        record["category"] = category or None
-        record["category_source"] = source if category else None
-        changed = True
-        break
-    if changed:
-        _write_index(records, home)
-    return changed
-
-
-def set_keep(memo_id, keep, home=None) -> bool:
-    """Pin or unpin a memo's audio against the retention policy."""
-    records = load_memos(home)
-    for record in records:
-        if record.get("id") == memo_id:
-            record["keep"] = bool(keep)
+    with _file_lock(index_file(home)):
+        records = load_memos(home)
+        for record in records:
+            if record.get("id") != memo_id:
+                continue
+            if source == CATEGORY_ROUTER and record.get("category_source") == CATEGORY_MANUAL:
+                return False
+            record["category"] = category or None
+            record["category_source"] = source if category else None
             _write_index(records, home)
             return True
     return False
 
 
-def _rewrite_markdown(records, home=None) -> None:
-    """Rebuild memos.md from the records, in queue 07's exact format."""
+def set_keep(memo_id, keep, home=None) -> bool:
+    """Pin or unpin a memo's audio against the retention policy."""
+    with _file_lock(index_file(home)):
+        records = load_memos(home)
+        for record in records:
+            if record.get("id") == memo_id:
+                record["keep"] = bool(keep)
+                _write_index(records, home)
+                return True
+    return False
+
+
+def edit_memo_text(memo_id, text, home=None) -> bool:
+    with _file_lock(index_file(home)):
+        records = load_memos(home)
+        for record in records:
+            if record.get("id") == memo_id:
+                record["text"] = text
+                _write_index(records, home)
+                _rewrite_markdown(records, home)
+                return True
+    return False
+
+
+def _markdown_entry(record):
+    stamp = str(record.get("at", "")).replace("T", " ")
+    metadata = ""
+    if record.get("source") == SOURCE_PHONE:
+        kind = "audio" if record.get("audio") else "video" if record.get("video") else "text"
+        metadata = f"<!-- {record['id']} {kind} -->\n"
+    else:
+        stamp = stamp[:16]
+    body = [f"## {stamp}\n{metadata}{record.get('text', '')}\n"]
+    for kind in ("audio", "video"):
+        if record.get(kind):
+            body.append(f"[{kind}: {record[kind]}]\n")
+    if record.get("partial"):
+        body.append("[partial: true]\n")
+    return "".join(body) + "\n"
+
+
+def _phone_markdown(records):
+    body = "".join(_markdown_entry(r) for r in records if r.get("source") == SOURCE_PHONE)
+    return _PHONE_SECTION_START + body + _PHONE_SECTION_END if body else ""
+
+
+def _write_phone_markdown(records, home):
+    """Replace the managed section without normalizing the user's other notes."""
     path = memo_file(home)
-    body = ["# Memos\n\n"]
-    for record in records:
-        stamp = str(record.get("at", "")).replace("T", " ")[:16]
-        body.append(f"## {stamp}\n{record.get('text', '')}\n")
-        if record.get("audio"):
-            body.append(f"[audio: {record['audio']}]\n")
-        if record.get("video"):
-            body.append(f"[video: {record['video']}]\n")
-        if record.get("partial"):
-            body.append("[partial: true]\n")
-        body.append("\n")
-    text = "".join(body)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
-    with _file_lock(path):
-        try:
-            with temporary.open("w", encoding="utf-8") as handle:
-                handle.write(text)
-                handle.flush()
-                os.fsync(handle.fileno())
-            _replace_with_retry(temporary, path)
-        finally:
-            try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
+    try:
+        with path.open(encoding="utf-8", newline="") as stream:
+            current = stream.read()
+    except FileNotFoundError:
+        current = "# Memos\n\n"
+    newline = "\r\n" if "\r\n" in current else "\n"
+    section = _phone_markdown(records).replace("\n", newline)
+    if _PHONE_SECTION.search(current):
+        updated = _PHONE_SECTION.sub(lambda _match: section, current, count=1)
+    else:
+        sep = newline * (1 if current.endswith("\n") else 2)
+        updated = current + sep + section
+    if updated != current:
+        _replace_text(path, updated)
 
 
-def delete_memo(memo_id, home=None) -> bool:
+def _rewrite_markdown(records, home=None) -> None:
+    """Rebuild the manual records and the phone section of memos.md."""
+    local = "".join(_markdown_entry(r) for r in records if r.get("source") != SOURCE_PHONE)
+    _replace_text(memo_file(home), "# Memos\n\n" + local + _phone_markdown(records))
+
+
+def delete_memo(memo_id, home=None, config=None) -> bool:
     """Remove one memo, its media, and its line in the markdown mirror.
 
     The mirror is rewritten too, not just the index: the page offers "open
@@ -450,24 +574,35 @@ def delete_memo(memo_id, home=None) -> bool:
     time a memo is deleted; the index is the store of record, and this keeps
     the two from disagreeing about what exists.
     """
-    records = load_memos(home)
-    kept = [r for r in records if r.get("id") != memo_id]
-    if len(kept) == len(records):
-        return False
-    gone = [r for r in records if r.get("id") == memo_id]
-    _write_index(kept, home)
-    try:
-        _rewrite_markdown(kept, home)
-    except OSError as exc:
-        logger.warning("[MEMO] Could not rewrite %s: %s", memo_file(home), exc)
-    for record in gone:
-        for path in (audio_path_for(record, home), video_path_for(record, home)):
-            if path is None:
-                continue
+    with _file_lock(index_file(home)):
+        records = load_memos(home)
+        kept = [r for r in records if r.get("id") != memo_id]
+        gone = [r for r in records if r.get("id") == memo_id]
+        if not gone:
+            return False
+        if any(r.get("source") == SOURCE_PHONE for r in gone):
+            dismissed = _dismissed_phone_ids(home)
+            dismissed.add(memo_id)
+            _replace_text(_dismissed_phone_file(home), json.dumps(sorted(dismissed)) + "\n")
+            _write_phone_markdown(kept, home)
+            _write_index(kept, home)
+        else:
+            _write_index(kept, home)
             try:
-                path.unlink()
+                _rewrite_markdown(kept, home)
             except OSError as exc:
-                logger.debug("[MEMO] Could not delete media %s: %s", path, exc)
+                logger.warning("[MEMO] Could not rewrite %s: %s", memo_file(home), exc)
+        vaults = tuple(_configured_vaults(config))
+        for record in gone:
+            if record.get("source") == SOURCE_PHONE:
+                continue
+            for path in (audio_path_for(record, home), video_path_for(record, home)):
+                if path is None or any(path.is_relative_to(vault) for vault in vaults):
+                    continue
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    logger.debug("[MEMO] Could not delete media %s: %s", path, exc)
     return True
 
 
@@ -580,6 +715,17 @@ def _audio_settings(config) -> tuple:
     return days, max_mb
 
 
+def _configured_vaults(config):
+    settings = (config or {}).get("phone_memos")
+    phone_vault = settings.get("vault_dir") if isinstance(settings, dict) else None
+    for directory in (phone_vault, vault_settings(config).get("vault_dir")):
+        if isinstance(directory, str) and directory.strip():
+            try:
+                yield Path(os.path.expandvars(directory)).expanduser().resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+
+
 def prune_audio(config=None, home=None, now=None) -> list:
     """Apply the retention policy and return the ids whose audio was removed.
 
@@ -592,13 +738,23 @@ def prune_audio(config=None, home=None, now=None) -> list:
     `audio_pruned` so the UI says "audio expired" instead of showing a play
     button that does nothing.
     """
+    with _file_lock(index_file(home)):
+        return _prune_audio_locked(config, home, now)
+
+
+def _prune_audio_locked(config, home, now):
     days, max_mb = _audio_settings(config)
     records = load_memos(home)
     moment = now or datetime.now()
+    local_audio_dir = memo_dir(home).resolve() / "audio"
+    vault_dirs = tuple(_configured_vaults(config))
     live = []
     for record in records:
+        if record.get("source") == SOURCE_PHONE or record.get("keep"):
+            continue
         path = audio_path_for(record, home)
-        if path is None or record.get("keep"):
+        if (path is None or not path.is_relative_to(local_audio_dir)
+                or any(path.is_relative_to(vault) for vault in vault_dirs)):
             continue
         try:
             stat = path.stat()

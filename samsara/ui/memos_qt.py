@@ -29,6 +29,7 @@ path. Video opens in the user's default media player.
 from __future__ import annotations
 
 import wave
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -40,7 +41,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QDesktopServices
 
-from samsara import quick_memo
+from samsara import phone_memos, quick_memo
 from samsara.log import get_logger
 from samsara.ui import theme
 
@@ -80,18 +81,27 @@ def summarise(record: dict, width: int = 96) -> str:
         text = text[: width - 1].rstrip() + chr(0x2026)
     category = record.get("category")
     middle = f"  {MIDDLE_DOT} {category}" if category else ""
+    if record.get("source") == quick_memo.SOURCE_PHONE:
+        middle += f"  {MIDDLE_DOT} {quick_memo.SOURCE_PHONE}"
     media = "Video  " if record.get("video") else ""
-    if record.get("partial"):
+    if record.get("video") and record.get("partial"):
         media = "Partial video  "
     return f"{stamp}{middle}  {EM_DASH}  {media}{text}"
 
 
 def playable(record: dict, home=None) -> Optional[Path]:
-    """The WAV to play for this memo, or None."""
+    """The audio file to play for this memo, or None."""
     path = quick_memo.audio_path_for(record, home)
     if path is None or not path.exists():
         return None
     return path
+
+
+def _memo_time(record):
+    try:
+        return datetime.fromisoformat(record["at"]).timestamp()
+    except (KeyError, TypeError, ValueError, OSError, OverflowError):
+        return float("-inf")
 
 
 def read_wav(path):
@@ -158,13 +168,21 @@ class MemosPage(QWidget):
     """The hub's Memos page."""
 
     _batch_ready = Signal(object, str)
+    _phone_import_finished = Signal(object)
 
     def __init__(self, app, parent=None, home=None, player=None):
         super().__init__(parent)
         self.setFont(theme.qfont(theme.TYPE_BODY))
         self._app = app
-        self._home = home
+        self._home = home if home is not None else (self._config().get("memo_file") or None)
         self._player = player if player is not None else _Player()
+        self._phone_player = None
+        self._phone_playing_id = None
+        self._phone_import_pending = False
+        self._phone_import_running = False
+        self._play_timer = QTimer(self)
+        self._play_timer.setSingleShot(True)
+        self._play_timer.timeout.connect(self._reset_play)
         self._records = []
         self._filtered = []
         self._pending_delete = None
@@ -173,6 +191,7 @@ class MemosPage(QWidget):
         self._editing_id = None
         self._batch_runner = None
         self._batch_ready.connect(self._show_batch_preview)
+        self._phone_import_finished.connect(self._after_phone_import)
         self._build()
         self.reload()
 
@@ -372,7 +391,7 @@ class MemosPage(QWidget):
         detail.addWidget(self._save_btn, alignment=Qt.AlignmentFlag.AlignLeft)
         actions = QHBoxLayout()
         actions.setSpacing(8)
-        self._play_btn = self._button(PLAY, self.play_selected)
+        self._play_btn = self._button(PLAY, self._toggle_playback)
         self._copy_btn = self._button(COPY, self.copy_selected)
         self._delete_btn = self._button(DELETE, self.request_delete)
         self._confirm_btn = self._button(CONFIRM_DELETE, self.confirm_delete, danger=True)
@@ -482,6 +501,8 @@ class MemosPage(QWidget):
             category = self._label(record.get("category") or UNCATEGORISED, theme.TYPE_MIN, True)
             category.setStyleSheet(category.styleSheet() + f"background: {theme.BG2}; border-radius: 4px; padding: 3px 7px;")
             meta.addWidget(category)
+            if record.get("source") == quick_memo.SOURCE_PHONE:
+                meta.addWidget(self._label(quick_memo.SOURCE_PHONE, theme.TYPE_MIN, True))  # PLACEHOLDER COPY (1309)
             if record.get("video"):
                 meta.addWidget(self._label("Partial video" if record.get("partial") else "Video", theme.TYPE_MIN, True))
             meta.addStretch()
@@ -506,13 +527,8 @@ class MemosPage(QWidget):
         if record is None or not text:
             return False
         try:
-            records = quick_memo.load_memos(self._home)
-            target = next((r for r in records if r.get("id") == record.get("id")), None)
-            if target is None:
+            if not quick_memo.edit_memo_text(record["id"], text, self._home):
                 return False
-            target["text"] = text
-            quick_memo._write_index(records, self._home)
-            quick_memo._rewrite_markdown(records, self._home)
         except Exception as exc:
             logger.warning("[MEMO] Edit failed: %s", exc)
             self._status.setText("Memo changes could not be saved.")
@@ -532,16 +548,40 @@ class MemosPage(QWidget):
 
     def reload(self):
         """Re-read the store. Cheap enough to call whenever the page opens."""
+        self._reload_store()
+        if self._phone_import_running:
+            self._phone_import_pending = True
+        else:
+            self._start_phone_import()
+
+    def _start_phone_import(self):
+        self._phone_import_running = True
+        phone_memos.import_in_background(self._config(), self._home, self._phone_import_finished.emit)
+
+    def _after_phone_import(self, result):
+        self._phone_import_running = False
+        if result is not None:
+            self._reload_store(only_if_changed=True)
+        if self._phone_import_pending:
+            self._phone_import_pending = False
+            self._start_phone_import()
+
+    def _reload_store(self, only_if_changed=False):
         self._remember_draft()
         self._refresh_memo_keys()
         try:
-            self._records = list(reversed(quick_memo.load_memos(self._home)))
+            records = sorted(reversed(quick_memo.load_memos(self._home)), key=_memo_time, reverse=True)
         except Exception as exc:
             logger.warning("[MEMO] Could not load memos: %s", exc)
-            self._records = []
+            records = []
+        if only_if_changed and records == self._records:
+            return
+        selected_id = (self.selected or {}).get("id") if only_if_changed else None
+        self._editing_id = None
+        self._records = records
         self._reload_categories()
         self._checked_ids.intersection_update(r["id"] for r in self._records)
-        self._apply_filter()
+        self._apply_filter(selected_id=selected_id)
 
     def _config(self):
         config = getattr(self._app, "config", {})
@@ -627,7 +667,7 @@ class MemosPage(QWidget):
         self._category.setCurrentText(current)
         self._category.blockSignals(False)
 
-    def _apply_filter(self):
+    def _apply_filter(self, *, selected_id=None):
         self._remember_draft()
         self._editing_id = None
         needle = self._search.text()
@@ -649,7 +689,9 @@ class MemosPage(QWidget):
         self._empty.setVisible(is_empty)
         self._list.setVisible(not is_empty)
         if self._filtered:
-            self._list.setCurrentRow(0)
+            row = next((i for i, record in enumerate(self._filtered)
+                        if record["id"] == selected_id), 0)
+            self._list.setCurrentRow(row)
         self._count.setText(f"{len(self._filtered)} memos")
         self._update_batch_total()
         self.cancel_delete()
@@ -659,9 +701,10 @@ class MemosPage(QWidget):
         stamp = str(record.get("at", "")).replace("T", " ")[:16]
         category = record.get("category") or UNCATEGORISED
         media = "Video memo. " if record.get("video") else ""
-        if record.get("partial"):
+        if record.get("video") and record.get("partial"):
             media = "Partial video memo. "
-        return f"{stamp}, {category}. {media}{record.get('text', '')}"
+        source = f", {quick_memo.SOURCE_PHONE}" if record.get("source") == quick_memo.SOURCE_PHONE else ""
+        return f"{stamp}, {category}{source}. {media}{record.get('text', '')}"
 
     # ---- Selection ------------------------------------------------------
 
@@ -684,10 +727,10 @@ class MemosPage(QWidget):
         video_path = quick_memo.video_path_for(record, self._home) if has else None
         has_video = bool(video_path and video_path.exists())
         has_audio = has and playable(record, self._home) is not None
-        self._play_btn.setText(OPEN_VIDEO if has_video else PLAY)
-        self._play_btn.setAccessibleName(OPEN_VIDEO if has_video else PLAY)
-        self._play_btn.setFixedWidth(self._play_btn.sizeHint().width())
-        self._play_btn.setEnabled(bool(has_video or has_audio))
+        playing_phone = has and record["id"] == self._phone_playing_id
+        play_label = OPEN_VIDEO if has_video else PLAY
+        self._set_play_label(STOP if playing_phone else play_label)
+        self._play_btn.setEnabled(bool(playing_phone or has_video or has_audio))
         self._copy_btn.setEnabled(has)
         self._delete_btn.setEnabled(has)
         self._category.setEnabled(has)
@@ -941,6 +984,7 @@ class MemosPage(QWidget):
             return False
         video_path = quick_memo.video_path_for(record, self._home)
         if video_path is not None and video_path.exists():
+            self._reset_play()
             opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(video_path)))
             self._status.setText("" if opened else "That video could not be opened.")
             return bool(opened)
@@ -951,16 +995,57 @@ class MemosPage(QWidget):
         if path is None:
             self._status.setText(AUDIO_EXPIRED if record.get("audio_pruned") else NO_AUDIO)
             return False
+        self._reset_play()
+        if record.get("source") == quick_memo.SOURCE_PHONE:
+            return self._play_phone_audio(path, record["id"])
         if self._player.play(path):
-            self._play_btn.setText(STOP)
-            self._play_btn.setAccessibleName(STOP)
+            self._set_play_label(STOP)
             self._status.setText("")
             # The button goes back to Play when the clip is over; the
             # duration is known from the file, so no polling is needed.
-            QTimer.singleShot(self._duration_ms(path), self._reset_play)
+            self._play_timer.start(self._duration_ms(path))
             return True
         self._status.setText("That memo's audio could not be played.")
         return False
+
+    def _play_phone_audio(self, path, memo_id):
+        try:
+            if self._phone_player is None:
+                from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+
+                self._phone_player = QMediaPlayer(self)
+                self._phone_player.setAudioOutput(QAudioOutput(self._phone_player))
+                self._phone_player.mediaStatusChanged.connect(self._phone_media_status)
+                self._phone_player.errorOccurred.connect(self._phone_play_error)
+        except ImportError:
+            opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+            self._status.setText("" if opened else "That memo's audio could not be played.")
+            return bool(opened)
+        self._phone_playing_id = memo_id
+        self._set_play_label(STOP)
+        self._status.clear()
+        self._phone_player.setSource(QUrl.fromLocalFile(str(path)))
+        self._phone_player.play()
+        return True
+
+    def _phone_media_status(self, status):
+        if status == self._phone_player.MediaStatus.EndOfMedia:
+            self._reset_play()
+
+    def _phone_play_error(self, *_error):
+        self._reset_play()
+        self._status.setText("That memo's audio could not be played.")
+
+    def _toggle_playback(self):
+        if self._play_btn.text() == STOP:
+            self.stop_playback()
+        else:
+            self.play_selected()
+
+    def _set_play_label(self, label):
+        self._play_btn.setText(label)
+        self._play_btn.setAccessibleName(label)
+        self._play_btn.setFixedWidth(self._play_btn.sizeHint().width())
 
     def _duration_ms(self, path) -> int:
         try:
@@ -970,9 +1055,14 @@ class MemosPage(QWidget):
             return 1000
 
     def _reset_play(self):
+        self._play_timer.stop()
         self._player.stop()
-        self._play_btn.setText(PLAY)
-        self._play_btn.setAccessibleName(PLAY)
+        self._phone_playing_id = None
+        if self._phone_player is not None:
+            self._phone_player.stop()
+            self._phone_player.setSource(QUrl())
+        video_path = quick_memo.video_path_for(self.selected, self._home)
+        self._set_play_label(OPEN_VIDEO if video_path and video_path.exists() else PLAY)
 
     def stop_playback(self):
         self._reset_play()
@@ -1001,7 +1091,10 @@ class MemosPage(QWidget):
         self._confirm_btn.setVisible(True)
         self._cancel_btn.setVisible(True)
         self._confirm_btn.setFocus()
-        self._status.setText(f"{CONFIRM_DELETE} This also deletes its audio or video.")
+        message = CONFIRM_DELETE
+        if record.get("source") != quick_memo.SOURCE_PHONE:
+            message += " This also deletes its audio or video."
+        self._status.setText(message)
 
     def cancel_delete(self):
         self._pending_delete = None
@@ -1015,7 +1108,7 @@ class MemosPage(QWidget):
         if not memo_id:
             return False
         try:
-            gone = quick_memo.delete_memo(memo_id, self._home)
+            gone = quick_memo.delete_memo(memo_id, self._home, config=self._config())
         except Exception as exc:
             logger.warning("[MEMO] Delete failed: %s", exc)
             return False
@@ -1093,7 +1186,7 @@ class MemosPage(QWidget):
             if self._pending_delete:
                 self.cancel_delete()
                 self._status.setText("")
-            elif self._player.playing:
+            elif self._player.playing or self._phone_playing_id is not None:
                 self.stop_playback()
             elif self._search.text():
                 self._search.clear()

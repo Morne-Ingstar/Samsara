@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QPushButton, QSizePolicy, QStackedWidget, QStatusBar, QVBoxLayout, QWidget,
 )
 
-from samsara import __version__, config_defaults
+from samsara import __version__, config_defaults, phone_memos
 from samsara.ui import qt_runtime, theme, window_activation, window_geometry
 from samsara.ui.tray_qt import MarkFrame, idle_brand_icon_path, paint_mark
 from samsara.ui.command_marquee import build_example_strip, example_text
@@ -920,6 +920,8 @@ class MainWindowQt:
         self._app    = app
         self._window: "_MainWindow | None" = None
         self._init_posted = False
+        config = getattr(app, "config", {}) or {}
+        phone_memos.import_in_background(config, home=config.get("memo_file") or None)
 
     # ---- Public API (callable from any thread) ------------------------------
 

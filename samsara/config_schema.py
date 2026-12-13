@@ -64,6 +64,18 @@ def spoken_notices_for_level(level) -> str:
 
 
 SETTINGS_SCHEMA = {
+    "phone_memos.enabled": {
+        "type": "bool", "default": True, "tab": "general", "settings_ui": False,
+        "ui_less_reason": "Config-only switch for importing Sigil captures into Memos.",
+    },
+    "phone_memos.vault_dir": {
+        "type": "str", "default": "", "tab": "general", "settings_ui": False,
+        "ui_less_reason": "Defaults to voice_memo.vault_dir or Sigil's configured vault when unset.",
+    },
+    "phone_memos.note_relpath": {
+        "type": "str", "default": "Inbox/Capture.md", "tab": "general", "settings_ui": False,
+        "ui_less_reason": "Vault-relative capture note. Sigil's configured note is used when discovering its vault.",
+    },
     "report_upload_contact": {
         "type": "str", "default": "", "tab": "general", "settings_ui": False,
         "ui_less_reason": "Optional contact edited and remembered in the problem-report preview.",
