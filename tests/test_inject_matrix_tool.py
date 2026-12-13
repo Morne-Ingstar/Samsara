@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -59,10 +60,12 @@ def window_apis(monkeypatch):
     win32gui.GetClassName = Mock(return_value="Chrome_WidgetWin_1")
     win32gui.GetWindowText = Mock()
     win32gui.IsWindowVisible = Mock(return_value=True)
+    win32gui.IsIconic = Mock(return_value=False)
     win32process = ModuleType("win32process")
     win32process.GetWindowThreadProcessId = Mock(return_value=(1, 42))
     monkeypatch.setitem(sys.modules, "win32gui", win32gui)
     monkeypatch.setitem(sys.modules, "win32process", win32process)
+    monkeypatch.setattr(inject_matrix.psutil, "Process", Mock(side_effect=inject_matrix.psutil.NoSuchProcess(42)))
     return win32gui, win32process
 
 
@@ -143,12 +146,35 @@ def test_window_lookup_rejects_a_match_if_the_browser_has_exited(probe_process):
     lookup.assert_called_once_with(42)
 
 
+def test_window_lookup_accepts_a_descendant_and_rejects_an_unrelated_exact_title(monkeypatch, window_apis):
+    win32gui, win32process = window_apis
+    win32gui.FindWindow.return_value = 10
+
+    def enum_windows(visit, context):
+        for hwnd in (10, 20):
+            visit(hwnd, context)
+
+    win32gui.EnumWindows.side_effect = enum_windows
+    win32gui.GetWindowText.return_value = "inject_matrix_probe - Brave"
+    win32process.GetWindowThreadProcessId.side_effect = {10: (1, 99), 20: (2, 44)}.__getitem__
+    parent = Mock()
+    parent.children.return_value = [SimpleNamespace(pid=43), SimpleNamespace(pid=44)]
+    monkeypatch.setattr(inject_matrix.psutil, "Process", Mock(return_value=parent))
+
+    assert inject_matrix._window_lookup()(42) == 20
+    parent.children.assert_called_once_with(recursive=True)
+    win32gui.GetWindowText.assert_called_once_with(20)
+
+
 @pytest.fixture
-def desktop(monkeypatch):
+def desktop(monkeypatch, window_apis):
     state = SimpleNamespace(
         hwnd=123, foreground=999, focused=object(), value="old text", now=0,
         exists=True, activate=True, focus=True, clear=True, clear_pending=False,
+        iconic=False, restore_pending=False, activation_pending=False,
     )
+    win32gui, _ = window_apis
+    win32gui.IsIconic.side_effect = lambda hwnd: state.iconic
     control = Mock()
     control.AcceleratorKey = "Ctrl+L"
     control.Name = "Localized address bar"
@@ -183,6 +209,12 @@ def desktop(monkeypatch):
 
     def sleep(seconds):
         state.now += seconds
+        if state.restore_pending:
+            state.iconic = False
+            state.restore_pending = False
+        if state.activation_pending:
+            state.foreground = state.hwnd
+            state.activation_pending = False
         if state.clear_pending:
             state.value = ""
             state.clear_pending = False
@@ -193,6 +225,7 @@ def desktop(monkeypatch):
         GetForegroundWindow=lambda: state.foreground,
         GetFocusedControl=lambda: state.focused,
         SetForegroundWindow=Mock(side_effect=activate_window),
+        SwitchToThisWindow=Mock(side_effect=activate_window),
         SendKeys=Mock(side_effect=send_keys),
         PatternId=SimpleNamespace(ValuePattern="value", TextPattern="text"),
     )
@@ -201,6 +234,73 @@ def desktop(monkeypatch):
     monkeypatch.setattr(inject_matrix, "hold_hotkey_down", lambda: False)
     monkeypatch.setattr(inject_matrix, "time", clock)
     return state, auto, window, control
+
+
+def test_background_probe_restores_then_retries_targeted_switch(monkeypatch, desktop, probe_process, window_apis):
+    state, auto, _, _ = desktop
+    _, win32process = window_apis
+    win32process.GetWindowThreadProcessId.return_value = (2, 44)
+    parent = Mock()
+    parent.children.return_value = [SimpleNamespace(pid=44)]
+    monkeypatch.setattr(inject_matrix.psutil, "Process", Mock(return_value=parent))
+    state.iconic = True
+    state.activate = False
+
+    def restore(hwnd, mode):
+        assert hwnd.value == state.hwnd
+        assert mode == 9  # SW_RESTORE
+        state.restore_pending = True
+
+    def switch(hwnd):
+        assert hwnd == state.hwnd
+        if auto.SwitchToThisWindow.call_count == 2:
+            state.activation_pending = True
+
+    restore_window = Mock(side_effect=restore)
+    monkeypatch.setattr(inject_matrix.user32, "ShowWindowAsync", restore_window)
+    auto.SwitchToThisWindow.side_effect = switch
+    activation = Mock()
+    activation.attach_mock(restore_window, "restore")
+    activation.attach_mock(auto.SetForegroundWindow, "direct")
+    activation.attach_mock(auto.SwitchToThisWindow, "switch")
+
+    inject_matrix._acquire_foreground(probe_process, state.hwnd)
+
+    assert [entry[0] for entry in activation.mock_calls] == ["restore", "direct", "switch", "switch"]
+    assert auto.SetForegroundWindow.call_args_list == [call(state.hwnd)]
+    assert state.foreground == state.hwnd
+    assert not state.iconic
+
+
+def test_foreground_retry_rejects_a_reused_window_handle(desktop, probe_process, window_apis):
+    state, auto, _, _ = desktop
+    _, win32process = window_apis
+    state.activate = False
+    win32process.GetWindowThreadProcessId.side_effect = [(1, 42), (2, 99)]
+
+    with pytest.raises(RuntimeError, match="probe browser window closed or changed owners"):
+        inject_matrix._acquire_foreground(probe_process, state.hwnd)
+
+    auto.SetForegroundWindow.assert_called_once_with(state.hwnd)
+    auto.SwitchToThisWindow.assert_not_called()
+    auto.SendKeys.assert_not_called()
+
+
+def test_rep_reacquires_foreground_lost_between_repetitions(desktop, probe_process):
+    state, auto, _, _ = desktop
+
+    def deliver(*, before_paste):
+        assert before_paste()
+        state.value = inject_matrix.TEXT
+
+    for _ in range(2):
+        assert inject_matrix._measure_rep(
+            probe_process, state.hwnd, "ce", "prod_paste_with_preservation", deliver
+        ) == inject_matrix.TEXT
+        state.foreground = 999
+
+    assert auto.SetForegroundWindow.call_args_list == [call(state.hwnd)] * 2
+    auto.SwitchToThisWindow.assert_not_called()
 
 
 @pytest.mark.parametrize("target", inject_matrix.TARGETS)
@@ -233,7 +333,11 @@ def test_each_rep_clears_the_owned_target_before_pasting(desktop, probe_process,
 
 @pytest.mark.parametrize(("flag", "error", "keys"), [
     ("exists", "target not found: omnibox", []),
-    ("activate", "probe browser did not come to the foreground", []),
+    pytest.param(
+        "activate", "Run the gate from an interactive console on the unlocked desktop", [],
+        # Keep the existing node ID when updating its 1476 foreground error expectation.
+        id="activate-probe browser did not come to the foreground-keys1",
+    ),
     ("focus", "target did not receive keyboard focus: omnibox", [call("{Ctrl}l")]),
     ("clear", "target did not clear or retain focus: omnibox", [call("{Ctrl}l"), call("{Ctrl}a{Delete}")]),
 ])
@@ -247,6 +351,10 @@ def test_failed_setup_prevents_delivery(desktop, probe_process, flag, error, key
 
     deliver.assert_not_called()
     assert auto.SendKeys.call_args_list == keys
+    if flag == "activate":
+        auto.SetForegroundWindow.assert_called_once_with(state.hwnd)
+        assert auto.SwitchToThisWindow.call_args_list == [call(state.hwnd)] * 3
+        assert state.now == pytest.approx(2)
 
 
 def test_paste_guard_rejects_focus_switch_during_clipboard_preparation(desktop, probe_process):
@@ -272,9 +380,9 @@ def test_text_pattern_readback_preserves_every_character(desktop):
     assert inject_matrix.summarize(got) == "FAIL"
 
 
-@pytest.mark.parametrize("window_appears", [True, False], ids=["success", "timeout"])
+@pytest.mark.parametrize("window_appears", [True, False, "denied"], ids=["success", "timeout", "denied"])
 def test_run_matrix_isolates_and_cleans_up_only_its_browser(
-    monkeypatch, window_apis, probe_process, window_appears
+    monkeypatch, window_apis, probe_process, window_appears, capsys, tmp_path
 ):
     clipboard = Mock()
     clipboard.paste.return_value = "saved"
@@ -321,7 +429,21 @@ def test_run_matrix_isolates_and_cleans_up_only_its_browser(
 
     monkeypatch.setattr(inject_matrix.subprocess, "Popen", launch)
 
-    if window_appears:
+    if window_appears == "denied":
+        message = (
+            "Windows blocked foreground activation for the probe browser. "
+            "Run the gate from an interactive console on the unlocked desktop."
+        )
+        measure.side_effect = inject_matrix._ForegroundUnavailable(message)
+        result_path = tmp_path / "gate.json"
+        monkeypatch.setattr(inject_matrix, "_result_path", Mock(return_value=result_path))
+        monkeypatch.setattr(inject_matrix, "detect_browser_path", Mock(return_value="brave.exe"))
+
+        assert inject_matrix.main(["--gate", "--browser", "brave"]) == 1
+        assert capsys.readouterr() == ("INJECT_MATRIX_GATE FAIL\n", f"{message}\n")
+        rows = json.loads(result_path.read_text(encoding="utf-8"))["results"]
+        assert [(row["verdict"], row["error"]) for row in rows] == [("FAIL", message)] * 8
+    elif window_appears:
         rows = inject_matrix._run_matrix("brave.exe", ("omnibox",), (strategy,), 2, quiet=True)
         assert [(row["rep"], row["verdict"]) for row in rows] == [(0, "PASS"), (1, "PASS")]
         assert measure.call_args_list == [call(probe_process, 123, "omnibox", strategy, deliver)] * 2
@@ -334,8 +456,8 @@ def test_run_matrix_isolates_and_cleans_up_only_its_browser(
     assert not profile_paths[0].exists()
     probe_process.kill.assert_called_once_with()
     probe_process.wait.assert_called_once_with(timeout=5)
-    process_by_pid.assert_called_once_with(42)
-    parent.children.assert_called_once_with(recursive=True)
+    assert process_by_pid.call_args_list == [call(42)] * 2
+    assert parent.children.call_args_list == [call(recursive=True)] * 2
     child.kill.assert_called_once_with()
     wait_for_children.assert_called_once_with([child], timeout=5)
     list_processes.assert_not_called()

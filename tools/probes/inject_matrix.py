@@ -95,6 +95,25 @@ class _WindowLookupUnavailable(RuntimeError):
     pass
 
 
+class _ForegroundUnavailable(RuntimeError):
+    pass
+
+
+# PLACEHOLDER COPY (1476b)
+_FOREGROUND_ERROR = (
+    "Windows blocked foreground activation for the probe browser. "
+    "Run the gate from an interactive console on the unlocked desktop."
+)
+
+
+def _probe_pids(browser_pid):
+    try:
+        children = psutil.Process(browser_pid).children(recursive=True)
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        children = []
+    return {browser_pid} | {child.pid for child in children}
+
+
 def _window_lookup():
     try:
         from pywintypes import error as WindowError
@@ -111,8 +130,10 @@ def _window_lookup():
         find_exact = FindWindow
 
     def find_owned_window(browser_pid):
+        browser_pids = _probe_pids(browser_pid)
+
         def is_owned(hwnd):
-            return GetWindowThreadProcessId(hwnd)[1] == browser_pid and IsWindowVisible(hwnd)
+            return GetWindowThreadProcessId(hwnd)[1] in browser_pids and IsWindowVisible(hwnd)
 
         exact = find_exact(BROWSER_WINDOW_CLASS, PROBE_TITLE)
         if exact:
@@ -150,13 +171,67 @@ def _find_window(find_window, browser_process):
         time.sleep(.25)
     raise RuntimeError("probe browser window did not appear")
 
-def _wait_for(check, timeout, error):
+def _poll_until(check, timeout):
     deadline = time.monotonic() + timeout
     while not check():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise RuntimeError(error)
+            return False
         time.sleep(min(.05, remaining))
+    return True
+
+
+def _wait_for(check, timeout, error):
+    if not _poll_until(check, timeout):
+        raise RuntimeError(error)
+
+
+def _require_probe_window(browser_process, hwnd):
+    from pywintypes import error as WindowError
+    from win32process import GetWindowThreadProcessId
+
+    try:
+        _, pid = GetWindowThreadProcessId(hwnd)
+    except WindowError:
+        pid = 0
+    browser_pid = browser_process.pid
+    if browser_process.poll() is None and pid and (
+        pid == browser_pid or pid in _probe_pids(browser_pid)
+    ):
+        return
+    # PLACEHOLDER COPY (1476b)
+    raise _ForegroundUnavailable("The probe browser window closed or changed owners.")
+
+
+def _acquire_foreground(browser_process, hwnd):
+    from win32con import SW_RESTORE
+    from win32gui import IsIconic
+
+    def is_foreground():
+        return auto.GetForegroundWindow() == hwnd and not IsIconic(hwnd)
+
+    # Use a window-specific switch when Windows denies ordinary background activation.
+    switch = auto.SwitchToThisWindow
+    for activate in (auto.SetForegroundWindow, switch, switch, switch):
+        _require_probe_window(browser_process, hwnd)
+        if is_foreground():
+            return
+        _ensure_hotkey_up()
+        if IsIconic(hwnd):
+            user32.ShowWindowAsync(ctypes.c_void_p(hwnd), SW_RESTORE)
+            if not _poll_until(lambda: not IsIconic(hwnd), .5):
+                continue
+            _require_probe_window(browser_process, hwnd)
+            if is_foreground():
+                return
+            _ensure_hotkey_up()
+        activate(hwnd)
+        if _poll_until(is_foreground, .5):
+            _require_probe_window(browser_process, hwnd)
+            if is_foreground():
+                return
+
+    raise _ForegroundUnavailable(_FOREGROUND_ERROR)
 
 
 def _target_has_focus(hwnd, control):
@@ -174,7 +249,7 @@ def _is_omnibox(control, _depth):
     return control.AcceleratorKey == "Ctrl+L" or control.Name == "Address and search bar"
 
 
-def _focus_target(hwnd, target):
+def _focus_target(browser_process, hwnd, target):
     window = auto.ControlFromHandle(hwnd)
     if target == "omnibox":
         control = window.EditControl(Compare=_is_omnibox)
@@ -185,15 +260,11 @@ def _focus_target(hwnd, target):
         # PLACEHOLDER COPY (1476)
         raise RuntimeError(f"target not found: {target}")
 
-    if auto.GetForegroundWindow() != hwnd:
-        auto.SetForegroundWindow(hwnd)
-        # PLACEHOLDER COPY (1476)
-        _wait_for(
-            lambda: auto.GetForegroundWindow() == hwnd, 2,
-            "probe browser did not come to the foreground",
-        )
+    _acquire_foreground(browser_process, hwnd)
     if target == "omnibox":
         _ensure_hotkey_up()
+        if auto.GetForegroundWindow() != hwnd:
+            raise _ForegroundUnavailable(_FOREGROUND_ERROR)
         auto.SendKeys("{Ctrl}l")
     else:
         control.SetFocus()
@@ -221,7 +292,7 @@ def _measure_rep(browser_process, hwnd, target, name, deliver):
     if browser_process.poll() is not None:
         # PLACEHOLDER COPY (1476)
         raise RuntimeError("probe browser exited before target setup")
-    control = _focus_target(hwnd, target)
+    control = _focus_target(browser_process, hwnd, target)
 
     def ready():
         return (
@@ -252,6 +323,7 @@ def _run_matrix(browser, targets, strats, reps, quiet=False):
     find_window = _window_lookup()
     saved_clipboard = pyperclip.paste()
     results = []
+    foreground_failure_reported = False
     try:
         _ensure_hotkey_up()
         with TemporaryDirectory(prefix=PROBE_TITLE + "_") as temp_dir:
@@ -276,6 +348,11 @@ def _run_matrix(browser, targets, strats, reps, quiet=False):
                             try:
                                 got = _measure_rep(browser_process, hwnd, target, name, table[name])
                                 verdict, error = summarize(got), None
+                            except _ForegroundUnavailable as exc:
+                                got, verdict, error = "", "FAIL", str(exc)
+                                if not foreground_failure_reported:
+                                    print(error, file=sys.stderr)
+                                    foreground_failure_reported = True
                             except Exception as exc: got, verdict, error = "", "FAIL", repr(exc)
                             row = {"target": target, "strategy": name, "rep": rep, "ms": round((time.perf_counter()-started)*1000, 1), "got": got, "verdict": verdict}
                             if error: row["error"] = error
