@@ -43,7 +43,7 @@ def test_shortcuts_and_help_order(window):
     window.show_tab('Shortcuts')
     page = window._pages['Shortcuts']
     assert [row.title for row in page.base_rows] == [
-        'Primary dictation', 'Command-only key', 'Session button', 'Ava held key',
+        'Primary dictation', 'Command-only key', 'Hands-free mode', 'Ava held key',  # 1480: renamed row.
         'Wake toggle', 'Cancel', 'Undo', 'Paste staged thought', 'Task held key',
         'Quick memo', 'Corrections', 'Keep this dictation',
     ]

@@ -296,7 +296,7 @@ class TestSettingsWindowConstruction:
         from samsara.ui.settings_qt import _SettingsWindow
         win = _SettingsWindow(_StubApp())
         rows = {row.title: row for row in win._pages['Shortcuts'].base_rows}
-        for title, keys in [('Session button', ['cmd_mode', 'cmd_tab_button']),
+        for title, keys in [('Hands-free mode', ['cmd_mode', 'cmd_tab_button']),  # 1480: renamed row.
                             ('Primary dictation', ['mode', 'hotkey'])]:
             assert all(rows[title].isAncestorOf(win._widgets[key]) for key in keys)
 
@@ -332,7 +332,7 @@ class TestSettingsWindowConstruction:
         win = _SettingsWindow(_StubApp())
         labels = {label for label, _desc, tab, *_ in win._search_rows
                   if tab == _TAB_NAMES.index('Shortcuts')}
-        assert {'Session button', 'Command-only key', 'Wake toggle', 'Primary dictation'} <= labels
+        assert {'Hands-free mode', 'Command-only key', 'Wake toggle', 'Primary dictation'} <= labels  # 1480
 
 
 class TestSidebarGrouping:

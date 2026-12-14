@@ -23,8 +23,11 @@ TERMS = {
         'Command Reference shows what to say to use a voice command. Search for an action, then select a command to see its exact wording.', 'commands/'),
     'wake-word': HelpTerm('wake-word', 'Wake word',
         'Say “{phrase}” to make Samsara listen for one command. To set it up, open Settings > Dictation > Wake word setup.', 'hands-free/#wake'),
+    # PLACEHOLDER COPY (1480): use the Settings label in both directions.
     'hands-free': HelpTerm('hands-free', 'Hands-free',
-        'Hands-free lets you speak commands or turn speech into text without holding a key. To start with a shortcut, turn on Session button in Settings > Dictation.', 'hands-free/#sessions'),
+        'Hands-free lets you speak commands or turn speech into text without holding a key. '
+        'Turn on Hands-free mode in Settings > Dictation. Choose its key or mouse button '
+        'in Settings > Shortcuts and select toggle.', 'hands-free/#sessions'),
     'listening-display': HelpTerm('listening-display', 'Listening display',
         'The on-screen display that shows what Samsara is doing while you speak. Compact is the small status display; Full is the larger dictation display. Choose your display in Settings.', 'settings/#ui.listening_display'),
     'command-packs': HelpTerm('command-packs', 'Command packs',
@@ -38,10 +41,10 @@ _GUIDES = frozenset(term.guide for term in TERMS.values())
 PAGE_HELP = {
     'Home': 'Use the listening control to pause or resume. Open Commands to browse commands, or Help for offline explanations, Quick Reference and recovery tools.',
     'General': 'In General, you can change the size of text and buttons and how Samsara looks. Choose Interface size and Theme, then select Apply.',
-    'Dictation': 'Dictation turns what you say into text. In Settings > Dictation, use Hands-free sends to choose when that text goes into your app.',
+    'Dictation': 'Dictation turns what you say into text. Turn on Hands-free mode to use its shortcut. Use Hands-free sends to choose when text goes into your app.',
     'Audio': 'In Audio, you can choose which sounds and spoken replies you hear. Use Feedback sounds and Voice feedback, then select Apply.',
     'Ava': 'Choose and set up your assistant. Availability depends on your configured provider and permissions. Apply saves changes.',
-    'Shortcuts': 'Choose keyboard shortcuts for dictation and commands. Apply saves changes.',
+    'Shortcuts': 'Choose shortcuts for dictation and commands. Use Hands-free mode to choose its key or mouse button and how it works. Apply saves changes.',
     'Help': 'Open an offline explanation or Quick Reference without a microphone or Internet connection. Setup guides, support and diagnostics remain below. Web links open only when you select them.',
     'History': 'Review earlier dictation here. Opening history does not dictate or run a command.',
     'Dictionary': 'Add words and preferred spellings to improve recognition.',

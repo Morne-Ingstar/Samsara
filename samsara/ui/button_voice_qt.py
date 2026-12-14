@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QAbstractButton, QCheckBox, QMenu
 from samsara.button_voice import (
     CAPTION_DISMISS_LABEL, normalize_label, phrases_for_label, source_phrases,
 )
+from samsara.button_voice_reference import CONTROL_VOICE_ALIASES
 
 
 # Deliberately bounded to the session surfaces named in 1150. No third-party
@@ -98,7 +99,9 @@ def visible_actions(app):
                     and not button.visibleRegion().isEmpty()):
                 label = button_label(button)
                 if label:
-                    result.append(Action((id(button), *_context(button, window)), label, weakref.ref(button)))
+                    aliases = CONTROL_VOICE_ALIASES.get(label, ()) if isinstance(button, QCheckBox) else ()
+                    result.append(Action((id(button), *_context(button, window)), label,
+                                         weakref.ref(button), aliases=aliases))
         if type(window).__module__ == "samsara.ui.ava_captions_qt":
             result.append(Action((id(window), "caption"), CAPTION_DISMISS_LABEL,
                                  weakref.ref(window), "dismiss"))

@@ -74,8 +74,9 @@ BASE = [
         "performance_mode"
     ],
     [
-        "Session button",
-        "Enable hands-free sessions from your shortcut.",
+        # PLACEHOLDER COPY (1480)
+        "Hands-free mode",
+        "Turn on the shortcut for hands-free mode. Choose its key and behavior in Settings > Shortcuts.",
         "cmd_tab_enabled",
         "command_mode.enabled"
     ],
@@ -497,6 +498,7 @@ def build(owner):
 
     owner._source_saves['general'][0] = save_sends
     page = owner.make_page(TITLE, SUBTITLE, BASE, ADVANCED)
+    owner._widgets["cmd_tab_enabled"].setAccessibleName("Hands-free mode")
     _add_speech_device(owner)
     sends_row = owner._rows_by_widget["hands_free_send_mode"]
     paste_word = cfg_get(owner.app.config, "command_mode.dictate_commit_word") or _DEFAULT_PASTE_WORD

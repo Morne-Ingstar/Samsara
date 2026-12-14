@@ -532,7 +532,8 @@ SETTINGS_SCHEMA = {
         "type": "bool", "default": True, "tab": "commands",
         "help": {"why": "While dictating, commands that need an app, number or other argument are typed as text. Use the command key or say command first to run them; turn this off to restore the old behavior.", "docs": "https://morneis.com/samsara/docs/settings/#command_mode.dictation_literal_commands_only"},
     },
-    "command_mode.enabled": {"type": "bool", "default": False, "tab": "commands", "help": {"why": "A session stays open across commands and dictation so you can keep working by voice. Enable this when you want that flow, then choose its button in Shortcuts. It is off by default, and the button setting has no session to open until this is enabled.", "docs": "https://morneis.com/samsara/docs/settings/#command_mode.enabled"}},
+    # PLACEHOLDER COPY (1480): Hands-free mode Settings help.
+    "command_mode.enabled": {"type": "bool", "default": False, "tab": "commands", "help": {"why": "Turn on Hands-free mode to use its shortcut. In Settings > Shortcuts, choose a key or mouse button and select toggle to dictate and run commands without holding it.", "docs": "https://morneis.com/samsara/docs/settings/#command_mode.enabled"}},
     "command_mode.button": {
         "type": "str",  # new captures use hold_key_rules; retain legacy stored names
         "default": "rctrl",
@@ -543,10 +544,10 @@ SETTINGS_SCHEMA = {
         "options": ["hold", "toggle"],
         "default": "hold",
         "tab": "commands",
-        "help": {"why": "Hold keeps the session button active while pressed; toggle changes state with each press. Choose the one your physical access and workflow support. New installs use toggle; existing configurations keep their choice.", "docs": "https://morneis.com/samsara/docs/settings/#command_mode.mode"},
+        "help": {"why": "Hold listens for commands only while you hold the shortcut. Toggle starts or stops hands-free dictation and commands with a press. Turn on Hands-free mode in Settings > Dictation to use this shortcut.", "docs": "https://morneis.com/samsara/docs/settings/#command_mode.mode"},
     },
     "scroll.target_foreground": {"type": "bool", "default": True, "tab": "commands", "help": {"why": "Voice scrolling follows the app you are using. If the pointer is over another app, move it to the active app's client centre and leave it there. Never move while a mouse button is held. Turn this off to always scroll under the pointer.", "docs": "https://morneis.com/samsara/docs/settings/#scroll.target_foreground"}},
-    "command_mode.suppress_button": {"type": "bool", "default": True, "tab": "commands", "help": {"why": "When Mouse 4 or 5 is a session button, browsers may also treat it as Back or Forward. This suppresses that original mouse action while the binding is in use. It is on by default to prevent unwanted navigation; turn it off if you need the mouse action more.", "docs": "https://morneis.com/samsara/docs/settings/#command_mode.suppress_button"}},
+    "command_mode.suppress_button": {"type": "bool", "default": True, "tab": "commands", "help": {"why": "When Mouse 4 or 5 is your Hands-free mode shortcut, browsers may also treat it as Back or Forward. This suppresses that original mouse action while the binding is in use. Turn it off if you still want the mouse button to go Back or Forward.", "docs": "https://morneis.com/samsara/docs/settings/#command_mode.suppress_button"}},
     "command_mode.enter_debounce_ms": {
         "type": "int",
         "min": 0,

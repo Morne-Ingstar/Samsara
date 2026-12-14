@@ -1,5 +1,8 @@
 """Control names for Quick Reference; checked against UI definitions (1150)."""
 
+# 1480: keep the spoken name for the renamed Dictation switch.
+CONTROL_VOICE_ALIASES = {"Hands-free mode": ("click session button",)}
+
 CONTROL_LABELS = (
     'Paste again',
     'Clear draft',
@@ -114,7 +117,7 @@ CONTROL_LABELS = (
     "Mute Ava's voice",
     'Number formatting',
     "Scroll the app you're using, not the one under the mouse",
-    'Session button',
+    'Hands-free mode',
     'Session-end sound',
     'Show recent words on Home',
     'Start at sign-in',

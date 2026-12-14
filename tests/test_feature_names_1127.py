@@ -50,7 +50,7 @@ def test_hands_free_definition_never_requires_holding_a_key():
     assert 'without holding a key' in text
     assert 'Hold keeps it open' not in text
     # 1331: the short definition points readers to the hands-free shortcut.
-    assert 'Session button in Settings > Dictation' in text
+    assert 'Hands-free mode in Settings > Dictation' in text  # 1480: renamed switch.
 
 
 def test_hold_and_wake_names_in_tray():

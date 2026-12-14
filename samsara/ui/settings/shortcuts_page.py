@@ -17,8 +17,10 @@ BASE = [
         "command_hotkey"
     ],
     [
-        "Session button",
-        "Choose the hands-free button and its behaviour.",
+        # PLACEHOLDER COPY (1480)
+        "Hands-free mode",
+        "Choose a key or mouse button. Toggle starts or stops dictation and "
+        "commands with a press. Hold listens for commands while pressed.",
         "cmd_tab_button,cmd_mode",
         "command_mode.button,command_mode.mode"
     ],
@@ -114,4 +116,9 @@ def build(owner):
     note = owner._widgets["ava_mode_key_off_note"]
     if note.parentWidget() is owner._widgets["ava_mode_key_warn"]:
         note.setParent(owner._source_store)
-    return owner.make_page(TITLE, SUBTITLE, BASE, ADVANCED)
+    page = owner.make_page(TITLE, SUBTITLE, BASE, ADVANCED)
+    owner._widgets["cmd_tab_button"].setAccessibleName("Hands-free mode shortcut")
+    behavior = owner._widgets["cmd_mode"].parentWidget()
+    behavior.setAccessibleName("Hands-free mode behavior")
+    behavior.refresh()
+    return page
