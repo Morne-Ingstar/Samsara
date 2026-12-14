@@ -151,6 +151,7 @@ def finish_hold(d, text=WORDS):
                  if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
                  and ast.unparse(stmt.value.func) == 'self.add_to_history')
     namespace = dict(self=d.app, text=text, raw=text, audio_duration=0.5,
+                     capture_target_hwnd=42,
                      tutorial_waiting=None, tutorial_capture=tutorial_capture, _paste=paste,
                      kept_session_draft=kept_session_draft, hold_continuation=NS(remember=Mock()))
     code = ast.Module(body=[*body[index:index + 3], send], type_ignores=[])

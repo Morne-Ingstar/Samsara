@@ -87,6 +87,7 @@ def _batch_hold(delivery):
                 ast.unparse(stmt.test) == "self.config['auto_paste'] or tutorial_waiting")
     statements = [*block[history_start:history_start + 3], send]
     ns = dict(self=delivery.app, text=WORDS, raw=WORDS, audio_duration=0.5,
+              capture_target_hwnd=42,
               tutorial_waiting=None, tutorial_capture=tutorial_capture, _paste=paste,
               hold_continuation=NS(remember=Mock()))
     exec(compile(ast.Module(body=statements, type_ignores=[]), '<batch hold delivery>', 'exec'), ns)

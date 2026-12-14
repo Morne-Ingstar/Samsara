@@ -1207,6 +1207,8 @@ def paste_with_preservation(
                         recovery.fail("Clipboard couldn't be replaced. Draft kept.")
                     return False
             else:
+                if before_stage is not None and not before_stage():
+                    return False
                 copy_private_text(text)
 
             # Capture the clipboard sequence number right after our own
@@ -1242,6 +1244,8 @@ def paste_with_preservation(
             if outcome == DeliveryOutcome.NOT_SENT:
                 return False
             if outcome != DeliveryOutcome.CONFIRMED and not getattr(outcome, 'suppress_keystroke', False):
+                if before_stage is not None and not before_stage():
+                    return False
                 if not _paste_target_matches(target):
                     logger.warning('[PASTE] Target changed before keystroke; paste not sent')
                     return False

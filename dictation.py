@@ -6254,24 +6254,12 @@ class DictationApp(SamsaraNavigationMixin, CommandFastPathMixin):
     # happened. The vocabulary lives in session_modes.outcome_chip (Qt-free,
     # tested); these helpers only schedule it onto the Qt thread.
 
-    #: Chip for the queue-50 elevated-window refusal (same text the session
-    #: outcome chip uses -- see session_modes.outcome_chip).
-    WINDOW_LOCKED_CHIP = chr(0x2717) + " can't type: admin window"   # session_modes.CHIP_CROSS
-
     def _play_window_locked(self) -> None:
         """The queue-50 'this window will not accept typing' earcon. Falls back
         to the error earcon for a sound theme without window_locked.wav, so it
         is never silent and never a success sound."""
         cache = getattr(self, '_sound_cache', None) or {}
         self.play_sound('window_locked' if 'window_locked' in cache else 'error')
-
-    def _announce_window_locked(self, verdict, lane: str) -> None:
-        """Log + earcon + chip for a delivery refused because the foreground
-        window runs at a higher integrity level."""
-        logger.warning("[INJECT] %s: not typing -- the foreground window runs as administrator and "
-                       "Windows would silently drop the text (%s)", lane, verdict.describe())
-        self._play_window_locked()
-        self._show_outcome_chip(self.WINDOW_LOCKED_CHIP, "error")
 
     # ── Ava readiness surface (queue 57) ────────────────────────────────────
     AVA_READINESS_CHIP_TTL_MS = 4000
@@ -8541,13 +8529,15 @@ class DictationApp(SamsaraNavigationMixin, CommandFastPathMixin):
                                 and _get_foreground_hwnd() == _target_hwnd
                             )
                             if not _target_ok:
+                                from samsara.paste import ELEVATED_TARGET
                                 if not self.config.get('auto_paste'):
                                     _label = 'Auto-paste off; send refused'
                                 elif getattr(self, '_wake_session_delivery_failed', False):
                                     _label = 'Paste failed; draft kept'
                                 else:
                                     _label = 'Send refused; draft not confirmed in target'
-                                self._show_outcome_chip(_label, 'error')
+                                if getattr(self, '_wake_session_delivery_failed', False) != ELEVATED_TARGET:
+                                    self._show_outcome_chip(_label, 'error')
                                 self._emit_wake_trace({"stage": "utterance_end", "result": "send_refused"})
                                 return
                             if getattr(self, '_wake_session_target_process', '') in ('claude.exe', 'chatgpt.exe'):
@@ -8602,12 +8592,14 @@ class DictationApp(SamsaraNavigationMixin, CommandFastPathMixin):
                 end_words = ww_config.get('end_words', ['over', 'done'])
                 for ew in end_words:
                     if match_whole_utterance(text, [ew]) is not None:
+                        from samsara.paste import ELEVATED_TARGET
                         logger.info(f"[END] End word detected: '{ew}'")
                         final_text = ' '.join(self.wake_dictation_buffer).strip()
                         self._emit_wake_trace({"stage": "end_word_detected", "phrase": ew,
                                                "buffered_text": ' '.join(self.wake_dictation_buffer),
                                                "final_output": final_text.strip()})
-                        if final_text.strip():
+                        if (final_text.strip()
+                                and getattr(self, '_wake_session_delivery_failed', False) != ELEVATED_TARGET):
                             if tutorial_capture.output_buffer(self, final_text) is False:
                                 self._emit_wake_trace({"stage": "utterance_end", "result": "delivery_failed"})
                                 return
@@ -9500,7 +9492,7 @@ class DictationApp(SamsaraNavigationMixin, CommandFastPathMixin):
     def _output_dictation(self, text):
         """Output dictated text"""
         from samsara.kept_dictations import note_wake_output; note_wake_output(self, text)
-        from samsara import tutorial_capture
+        from samsara import paste, tutorial_capture
         stage_timing = current_stage_timing() if getattr(self, "_stage_timing_enabled", False) else None
         pending_timings = getattr(self, "_wake_pending_stage_timings", [])
         self._wake_pending_stage_timings = []
@@ -9587,37 +9579,17 @@ class DictationApp(SamsaraNavigationMixin, CommandFastPathMixin):
         except Exception as _diag_exc:
             logger.debug(f"[DIAG] wake record failed: {_diag_exc}")
 
-        delivered = False
+        delivered, delivery_reason = False, None
         _wake_delivery_failed = (self.app_state == 'wake_session'
                                  and getattr(self, '_wake_session_delivery_failed', False))
         tutorial_waiting = tutorial_capture.current()
         if tutorial_waiting or (self.config['auto_paste'] and not _wake_delivery_failed):
-            logger.info(
-                f"[WS-DIAG] _output_dictation: wake_profile_active="
-                f"{getattr(self,'_wake_profile_active',None)} "
-                f"first_chunk={getattr(self,'_wake_session_first_chunk',None)} "
-                f"app_state={self.app_state!r}"
-            )
             if tutorial_waiting:
                 delivered = self._paste_preserving_clipboard(text, tutorial_dictation=tutorial_waiting)
                 if delivered and getattr(self, '_wake_profile_active', False):
                     self._wake_session_first_chunk = False
-            elif getattr(self, '_wake_profile_active', False):
-                _target_process = getattr(self, '_wake_session_target_process', '')
-                _target_hwnd = getattr(self, '_wake_session_target_hwnd', None)
-                if ((not _target_process or self._foreground_process_name() == _target_process)
-                        and (not _target_hwnd or _get_foreground_hwnd() == _target_hwnd)):
-                    if getattr(self, '_wake_session_first_chunk', True):
-                        delivered = self._deliver_text_to_focused_editor(text)
-                        if delivered:
-                            self._wake_session_first_chunk = False
-                    else:
-                        delivered = self._paste_preserving_clipboard(
-                            ' ' + text,
-                            before_paste=(lambda: _get_foreground_hwnd() == _target_hwnd)
-                            if _target_hwnd else None)
             else:
-                delivered = self._paste_preserving_clipboard(text)
+                delivered, delivery_reason = paste.deliver_wake_dictation(self, text, _get_foreground_hwnd)
         timing_outcome = ("typed" if delivered else
                           "error" if self.config['auto_paste'] or tutorial_waiting else "buffered")
         if stage_timing is not None:
@@ -9627,14 +9599,7 @@ class DictationApp(SamsaraNavigationMixin, CommandFastPathMixin):
             timing.complete(outcome=timing_outcome)
 
         if not delivered:
-            if self.app_state == 'wake_session':
-                self._wake_session_delivery_failed = True
-                self.wake_dictation_buffer.append(text.strip())
-                self._wake_failed_draft = ' '.join(self.wake_dictation_buffer)
-            self.play_sound("error")
-            from samsara.paste import retain_failed_dictation
-            retain_failed_dictation(self, text, raw)  # 986: History on failure too.
-            return False
+            return paste.finish_failed_wake(self, text, raw, delivery_reason)
 
         logger.info("[DELIVERY] Wake dictation sent; receipt reported by paste seam")
         self.add_to_history(text.strip(), is_command=False)
@@ -10092,9 +10057,8 @@ class DictationApp(SamsaraNavigationMixin, CommandFastPathMixin):
 
         from samsara.hold_diagnostics import begin; begin(self); speech_presence.begin_hold(self)
         self._tutorial_capture_token = tutorial_capture.begin(self)
+        self._hold_capture_target_hwnd = _get_foreground_hwnd()
         if self._live_surface_hold_parking_enabled():
-            # Freeze tutorial ownership and the ordinary destination before feedback.
-            self._hold_capture_target_hwnd = _get_foreground_hwnd()
             self._hold_capture_target_process = _get_foreground_exe_lower()
             self._hold_park_requested = False
 
@@ -10295,6 +10259,7 @@ class DictationApp(SamsaraNavigationMixin, CommandFastPathMixin):
         )
 
         tutorial_owner = getattr(self, '_tutorial_capture_token', None)
+        capture_target_hwnd = getattr(self, '_hold_capture_target_hwnd', None)
         ownership = self._take_recording_ownership()
         capture_end_ns = hold_backstop.capture_end_ns(self)
         park_hold_requested = bool(
@@ -10866,11 +10831,14 @@ class DictationApp(SamsaraNavigationMixin, CommandFastPathMixin):
                     tutorial_waiting = tutorial_owner
                     if tutorial_capture.revoked_hold(self, tutorial_owner, text, raw, audio_duration):
                         return
+                    if (not tutorial_waiting and self.config['auto_paste'] and not park_hold_requested
+                            and _paste.refuse_elevated_hold(self, text, raw, audio_duration,
+                                                           _get_foreground_hwnd, capture_target_hwnd)):
+                        return
                     target_changed = False
                     if self._live_surface_hold_parking_enabled():
-                        original_hwnd = getattr(self, '_hold_capture_target_hwnd', None)
                         target_changed = (
-                            original_hwnd is None or _get_foreground_hwnd() != original_hwnd
+                            capture_target_hwnd is None or _get_foreground_hwnd() != capture_target_hwnd
                         )
                     # We do not have a continuous preview decoder on this
                     # CPU path.  A terminal phrase is therefore never
@@ -10900,22 +10868,6 @@ class DictationApp(SamsaraNavigationMixin, CommandFastPathMixin):
                     logger.info("[TRANSCRIBED] Held dictation ready for delivery")
                     if stage_timing is not None:
                         stage_timing.mark("dispatch_start", words=len(text.split()))
-                    # Queue 50: this success sound used to play before the
-                    # paste below, even into an elevated window that drops
-                    # every keystroke. Check first; never claim success there.
-                    _verdict = injection_safety.window_integrity() if self.config['auto_paste'] and not tutorial_waiting else None
-                    if _verdict is not None and _verdict.blocked:
-                        self._announce_window_locked(_verdict, "hold dictation")
-                        self.add_to_history(text.strip(), is_command=False)
-                        self._log_history(
-                            raw_text=raw,
-                            display_text=text.strip(),
-                            duration_ms=int(audio_duration * 1000),
-                            mode="hold",
-                            status="failed",
-                            entry_type="dictation",
-                        )
-                        return
                     from samsara import hold_continuation; text = hold_continuation.prepare(self, text, _bench_raw_transcript, verbatim=_verbatim_active, tutorial=tutorial_waiting)
                     # History keeps the final before sending; the paste seam reports receipt.
                     # Permission alone cannot prove that Ctrl+V or typed input was received.
@@ -10969,9 +10921,12 @@ class DictationApp(SamsaraNavigationMixin, CommandFastPathMixin):
                     except Exception as _bench_exc:
                         logger.debug(f"[BENCH] append_sample failed: {_bench_exc}")
                     if self.config['auto_paste'] or tutorial_waiting:
-                        delivered = _paste.paste_ordinary_hold(self, text, **tutorial_capture.kwargs(tutorial_waiting))
+                        delivered, delivery_reason = _paste.paste_ordinary_hold(
+                            self, text, target_hwnd=capture_target_hwnd, return_reason=True,
+                            **tutorial_capture.kwargs(tutorial_waiting))
                         hold_continuation.remember(self, text, delivered)
                         if (delivered is False
+                                and delivery_reason != _paste.ELEVATED_TARGET
                                 and self._live_surface_hold_parking_enabled()):
                             # The injector explicitly reported failure.  Keep
                             # the authoritative final locally rather than
@@ -10987,6 +10942,8 @@ class DictationApp(SamsaraNavigationMixin, CommandFastPathMixin):
                         stage_timing.mark("action_done", outcome=(
                             "error" if (self.config['auto_paste'] or tutorial_waiting) and delivered is False
                             else "typed" if self.config['auto_paste'] or tutorial_waiting else "buffered"))
+                    if locals().get('delivery_reason') == _paste.ELEVATED_TARGET:
+                        return
                     from samsara import failure_reasons; failure_reasons.post_delivery_clipping(self, audio, locals().get('delivered'))
                     if hasattr(self, 'hints'):
                         self.hints.maybe_show(

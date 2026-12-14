@@ -5,7 +5,9 @@ The low-level clipboard snapshot/restore implementation lives in
 typed Unicode delivery, coordinates focus checks, and tracks native undo.
 """
 
+from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 import ctypes
 import logging
 import time
@@ -40,6 +42,11 @@ TYPED_RECOVERY_OUTCOMES = (DeliveryOutcome.TYPED_NOT_ARRIVED, DeliveryOutcome.TY
 # PLACEHOLDER COPY (986)
 FAILED_DELIVERY = "Text wasn't inserted. Copy your words from History."
 CLIPBOARD_FAILED_DELIVERY = "Clipboard backup failed. Copy your words from History."
+ELEVATED_TARGET = 'elevated_target'
+# PLACEHOLDER COPY (1474)
+ADMIN_REFUSAL = "Can't type into an Administrator window."
+ADMIN_HISTORY_NOTICE = ADMIN_REFUSAL + " Your words are in History."
+ADMIN_NOTICE_MS = 5000
 
 
 def _editor_snapshot():
@@ -226,13 +233,56 @@ class DeliveryResult(tuple):
 
 
 _ordinary_hold_app = ContextVar("ordinary_hold_paste_app", default=None)
+_dictation_target = ContextVar("dictation_delivery_target", default=None)
 
 
-def paste_ordinary_hold(app, text, **kwargs):
+@dataclass
+class _DictationTarget:
+    app: object
+    hwnd: int | None = None
+    reason: str | None = None
+    verdict: injection_safety.IntegrityVerdict | None = None
+
+    def allows_input(self, foreground):
+        if self.reason:
+            return False
+        hwnd = foreground()
+        if self.hwnd is None:
+            self.hwnd = hwnd
+        self.verdict = injection_safety.window_integrity(hwnd) if hwnd else None
+        if self.verdict is not None and self.verdict.blocked:
+            logger.warning("[INJECT] dictation refused: %s", self.verdict.describe())
+            self.reason = ELEVATED_TARGET
+            return False
+        current = foreground()
+        if not hwnd or hwnd != self.hwnd or current != hwnd:
+            self.reason = 'target_changed'
+            for changed in {current, self.hwnd} - {hwnd, None, 0}:
+                if injection_safety.window_integrity(changed).blocked:
+                    self.reason = ELEVATED_TARGET
+                    break
+        return self.reason is None
+
+
+@contextmanager
+def _guard_dictation(app, hwnd=None):
+    target = _DictationTarget(app, hwnd)
+    token = _dictation_target.set(target)
+    try:
+        yield target
+    finally:
+        _dictation_target.reset(token)
+
+
+def paste_ordinary_hold(app, text, *, target_hwnd=None, return_reason=False, **kwargs):
     """Mark one batch hold as it passes through the standard app wrapper."""
     token = _ordinary_hold_app.set(app)
     try:
-        return app._paste_preserving_clipboard(text, **kwargs)
+        with _guard_dictation(app, target_hwnd) as target:
+            sent = app._paste_preserving_clipboard(text, **kwargs)
+            if target.reason == ELEVATED_TARGET:
+                _show_admin_refusal(app, text, update_hold_status=True)
+            return (sent, target.reason) if return_reason else sent
     finally:
         _ordinary_hold_app.reset(token)
 
@@ -267,6 +317,16 @@ def paste_preserving_clipboard(
         # Consume before UI callbacks or dispatch can enter another route.
         _ordinary_hold_app.set(None)
     fenced = ordinary_hold or clipboard_only
+    target = _dictation_target.get()
+    if target is not None and target.app is not app:
+        target = None
+    target_guard = None
+    if target is not None:
+        def target_guard():
+            return target.allows_input(get_foreground_hwnd_fn)
+
+        caller_guard = before_paste
+        before_paste = lambda: (target_guard() and (caller_guard is None or caller_guard()))
     app._last_delivery = None  # 823: a new/failed attempt fences older selection receipts.
     app._unit_before = None
     app._undo_unit = None
@@ -283,6 +343,8 @@ def paste_preserving_clipboard(
     # their own announcement (session outcome, hold path) check earlier;
     # this guard makes every other lane fail honestly instead of "pasting".
     def _result(sent, confirmed, outcome=DeliveryOutcome.UNVERIFIED, reason=None):
+        if target is not None and not sent and target.reason:
+            reason = target.reason
         remember_unconfirmed(app, text, sent, confirmed, outcome)
         from samsara import dictation_history
         dictation_history.prepare_delivery(app, text)
@@ -300,13 +362,18 @@ def paste_preserving_clipboard(
         if not return_delivery_confirmation:
             if not typed_recovery:
                 delivery_verify.remember_standalone(app, text, sent, confirmed)
-                show_delivery_result(app, sent, outcome, feedback=feedback)
+                if target is None or reason != ELEVATED_TARGET:
+                    show_delivery_result(app, sent, outcome, feedback=feedback)
         return DeliveryResult(sent, confirmed, outcome) if return_delivery_confirmation else sent
 
-    _verdict = injection_safety.window_integrity()
+    if target_guard is not None and not target_guard():
+        return _result(False, False)
+    _verdict = target.verdict if target is not None else injection_safety.window_integrity()
     if _verdict is not None and _verdict.blocked:
         logger.warning("[INJECT] delivery refused: foreground window is elevated (%s)", _verdict.describe())
-        return _result(False, False, reason='elevated_target')
+        if target is not None:
+            target.reason = ELEVATED_TARGET
+        return _result(False, False, reason=ELEVATED_TARGET)
     delay = app.config.get('clipboard_delay', CLIPBOARD_RESTORE_DELAY)
     paste_target = {'hwnd': None, 'proof': None}
 
@@ -323,6 +390,15 @@ def paste_preserving_clipboard(
                      and app._foreground_wants_typed_injection()
                      and not (attempt is not None and attempt.mode == 'paste'))
     typed_reason = 'explicit_type_request' if explicit_type else 'under_paste_min_chars'
+    if target_guard is not None:
+        send_text = type_text_unicode_fn
+
+        def type_text_unicode_fn(value, **options):
+            if not target_guard():
+                from samsara.typed_dispatch import TypedDispatch
+                return TypedDispatch(0, len(value) * 2, 'target_changed')
+            return send_text(value, **options)
+
     _typed_failed = False
     if _typed_wanted:
         typed_result = typed_delivery.try_typing(app, text, typed_reason, before_paste,
@@ -446,6 +522,7 @@ def paste_preserving_clipboard(
                 logger.warning('[TYPE] Hold fallback did not complete')
     else:
         receipt = {"outcome": DeliveryOutcome.SENT}
+        stage_guard = {'before_stage': before_paste} if target is not None else {}
         paste_ok = paste_with_preservation_fn(
             text,
             paste_delay=CLIPBOARD_PASTE_DELAY,
@@ -453,8 +530,13 @@ def paste_preserving_clipboard(
             before_paste=_capture_target_before_paste,
             incomplete_snapshot_fallback=None if clipboard_only or (attempt is not None and attempt.mode == 'paste') else _typed_fallback_without_clipboard,
             delivery_observer=lambda outcome: receipt.update(outcome=outcome),
+            **stage_guard,
         )
 
+    if not paste_ok and target_guard is not None and not fallback['reason']:
+        # The fenced transport can refuse before invoking its callbacks.
+        if not target_guard():
+            return _result(False, False)
     if fallback['reason'] is not None:
         # A fallback may have inserted some words even if the sender threw.
         readback, typed = fallback['report'] or (delivery_verify.TypedReadback('not verifiable'), None)
@@ -463,6 +545,8 @@ def paste_preserving_clipboard(
             return typed_delivery.finish_fallback(app, text, paste_target['proof'], paste_target['hwnd'],
                                                   readback, typed, fallback['reason'], _result)
     if isinstance(paste_ok, Unsaveable):
+        if target is not None and target.reason:
+            return _result(False, False)
         return _result(False, False, paste_ok, reason=paste_ok.kind.value)
     outcome = DeliveryOutcome.NOT_SENT if fenced and not paste_ok else receipt["outcome"]
     # Accept existing boolean observers while the native seam uses three states.
@@ -581,14 +665,88 @@ def _recover_typed_delivery(app, text, feedback):
     return saved
 
 
-def retain_failed_dictation(app, text, raw):
+def _show_admin_refusal(app, text, *, update_hold_status=False):
+    from samsara import dictation_history
+
+    entry_id = dictation_history.entry_for(app)
+    store = getattr(app, 'history_db', None)
+    saved = False
+    if store is not None and entry_id is not None:
+        try:
+            rows = store.recent_windowed(entry_type='dictation', limit=1, before_id=entry_id + 1)
+            saved = bool(rows and rows[0]['id'] == entry_id and rows[0]['display_text'].strip() == text.strip())
+            if update_hold_status and rows and rows[0]['id'] == entry_id:
+                store.update_status(entry_id, 'failed')
+        except Exception:
+            logger.warning('[HISTORY] Could not confirm the Administrator refusal entry')
+    play = getattr(app, '_play_window_locked', None)
+    if callable(play):
+        play()
+    with dictation_history.bind_entry(app, entry_id if saved else None):
+        app._show_outcome_chip(ADMIN_HISTORY_NOTICE if saved else ADMIN_REFUSAL, 'error', ADMIN_NOTICE_MS)
+
+
+def refuse_elevated_hold(app, text, raw, audio_duration, foreground, target_hwnd):
+    """Retain a Hold take refused before delivery preparation begins."""
+    target = _DictationTarget(app, target_hwnd)
+    target.allows_input(foreground)
+    if target.reason != ELEVATED_TARGET:
+        return False
+    app.add_to_history(text.strip(), is_command=False)
+    app._log_history(raw_text=raw, display_text=text.strip(), mode='hold',
+                     duration_ms=int(audio_duration * 1000), status='failed', entry_type='dictation')
+    _show_admin_refusal(app, text)
+    return True
+
+
+def deliver_wake_dictation(app, text, foreground):
+    """Keep the first primer and subsequent delivery on the same wake target."""
+    profile = getattr(app, '_wake_profile_active', False)
+    hwnd = getattr(app, '_wake_session_target_hwnd', None) if profile else None
+    with _guard_dictation(app, hwnd) as target:
+        if not profile:
+            sent = app._paste_preserving_clipboard(text)
+        else:
+            process = getattr(app, '_wake_session_target_process', '')
+            if ((process and app._foreground_process_name() != process)
+                    or (hwnd and foreground() != hwnd)):
+                target.allows_input(foreground)
+                return False, target.reason
+            if getattr(app, '_wake_session_first_chunk', True):
+                sent = app._deliver_text_to_focused_editor(text)
+                if sent:
+                    app._wake_session_first_chunk = False
+            else:
+                sent = app._paste_preserving_clipboard(
+                    ' ' + text, before_paste=(lambda: foreground() == hwnd) if hwnd else None)
+        return sent, target.reason
+
+
+def finish_failed_wake(app, text, raw, reason):
+    prior = getattr(app, '_wake_session_delivery_failed', False) if app.app_state == 'wake_session' else False
+    if app.app_state == 'wake_session':
+        app._wake_session_delivery_failed = prior or reason or True
+        app.wake_dictation_buffer.append(text.strip())
+        app._wake_failed_draft = ' '.join(app.wake_dictation_buffer)
+    elevated = reason == ELEVATED_TARGET or prior == ELEVATED_TARGET
+    if not elevated:
+        app.play_sound('error')
+    retain_failed_dictation(app, text, raw, elevated=elevated, announce=prior != ELEVATED_TARGET)
+    return False
+
+
+def retain_failed_dictation(app, text, raw, *, elevated=False, announce=True):
     """Keep wake dictation in History too, before reporting failed delivery."""
     from samsara.dictation_history import recovered_delivery
-    if recovered_delivery(app, text):
+    if not elevated and recovered_delivery(app, text):
         return
     app.add_to_history(text, is_command=False)
     app._log_history(raw_text=raw, display_text=text, mode='wake',
                      status='failed', entry_type='dictation')
+    if elevated:
+        if announce:
+            _show_admin_refusal(app, text)
+        return
     if callable(show := getattr(app, '_show_outcome_chip', None)):
         # PLACEHOLDER COPY (986)
         show(FAILED_DELIVERY if getattr(app, 'config', {}).get('auto_paste', True)
@@ -599,18 +757,22 @@ def deliver_text_to_focused_editor(app, text):
     """Remove the wake focus primer, then deliver text through the app seam."""
     import pyautogui
 
-    target_hwnd = getattr(app, '_wake_session_target_hwnd', None)
-    if target_hwnd and _get_foreground_hwnd() != target_hwnd:
+    target = _dictation_target.get()
+    if target is None or target.app is not app:
+        target = _DictationTarget(app, getattr(app, '_wake_session_target_hwnd', None))
+    if not target.allows_input(_get_foreground_hwnd):
         return False
     # backspace removes focus-primer char; assumes empty input box at session start
     pyautogui.press('x')
     time.sleep(_WAKE_PRIMER_DELAY)
+    if not target.allows_input(_get_foreground_hwnd):
+        return False
     pyautogui.press('backspace')
     time.sleep(_WAKE_PRIMER_DELAY)
-    if target_hwnd:
-        return app._paste_preserving_clipboard(
-            text, before_paste=lambda: _get_foreground_hwnd() == target_hwnd)
-    return app._paste_preserving_clipboard(text)
+    if not target.allows_input(_get_foreground_hwnd):
+        return False
+    return app._paste_preserving_clipboard(
+        text, before_paste=lambda: _get_foreground_hwnd() == target.hwnd)
 
 
 def record_undoable_paste(
