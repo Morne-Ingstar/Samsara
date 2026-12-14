@@ -1,14 +1,17 @@
 """Audio Settings destination (285; placeholder copy)."""
 
 TITLE = "Audio"
-SUBTITLE = "Manage sounds, speech and captions in one place."
-BASE = [
+# PLACEHOLDER COPY (1484c): point to the single input-device picker.
+SUBTITLE = "Choose your microphone in General > Microphone."
+_OUTPUT = [
     [
         "Output device",
         "Choose where Samsara plays sound.",
         "output_combo",
         "output_device,output_device_name,output_device_hostapi"
-    ],
+    ]
+]
+_FEEDBACK_SOUNDS = [
     [
         "Feedback sounds",
         "Hear signals for recording and actions.",
@@ -26,25 +29,33 @@ BASE = [
         "Choose the feedback sound set.",
         "sound_theme_combo,soundPreview",
         "sound_theme"
-    ],
+    ]
+]
+_OTHER_APPS_AUDIO = [
     [
         "While recording",
         "Choose how other apps' audio is handled.",
         "adv_ducking_recording_mode",
         "ducking.recording_mode"
-    ],
+    ]
+]
+_VOICE_FEEDBACK = [
     [
         "Voice feedback",
         "Choose how much Samsara says aloud.",
         "tts_feedback_level",
         "tts.feedback_level,tts.enabled"
-    ],
+    ]
+]
+_SPEECH_ENGINE = [
     [
         "Speech engine",
         "Choose local Windows speech or a network voice.",
         "tts_engine",
         "tts.engine"
-    ],
+    ]
+]
+_VOICE_PLAYBACK = [
     [
         "Voice",
         "Choose a voice and hear a sample.",
@@ -62,7 +73,9 @@ BASE = [
         "Adjust speech independently of feedback sounds.",
         "tts_volume_slider",
         "tts.volume"
-    ],
+    ]
+]
+_AVA_VOICE = [
     [
         "Ava captions",
         "Show Ava's responses as text.",
@@ -76,14 +89,13 @@ BASE = [
         "accessibility.ava_mute_audio"
     ]
 ]
+# Keep the declaration inventory used by Settings' lazy control lookup.
+BASE = [
+    *_OUTPUT, *_FEEDBACK_SOUNDS, *_OTHER_APPS_AUDIO, *_VOICE_FEEDBACK,
+    *_SPEECH_ENGINE, *_VOICE_PLAYBACK, *_AVA_VOICE,
+]
 # PLACEHOLDER COPY (1127): canonical feature names.
 ADVANCED = [
-    [
-        "Speech during feedback",
-        "Remaining speech volume while feedback sounds play.",
-        "tts_duck_slider",
-        "audio_coordinator.duck_factor"
-    ],
     [
         "Session-end sound",
         "Play a sound when a session ends.",
@@ -91,8 +103,15 @@ ADVANCED = [
         "command_mode.exit_earcon"
     ],
     [
+        "Speech during feedback",
+        "Remaining speech volume while feedback sounds play.",
+        "tts_duck_slider",
+        "audio_coordinator.duck_factor"
+    ],
+    [
         "Spoken reply limit",
-        "Limit the length of spoken acknowledgements.",
+        # PLACEHOLDER COPY (1484c): distinguish commands from connected AI apps.
+        "Limit spoken command acknowledgements. For AI app replies, see Integrations > Spoken replies.",
         "cmd_tts_char_limit",
         "command_mode.tts_char_limit"
     ],
@@ -133,9 +152,9 @@ GROUPS = {
     'sound_feedback': 'Audio Feedback',
     'tts_feedback_level': 'Text-to-Speech',
     'tts_engine': 'Voice',
+    'adv_ducking_recording_mode': 'Other apps',
     'tts_duck_slider': 'Voice',
     'cmd_exit_earcon': 'Audio Feedback',
-    'cmd_tts_char_limit': 'Voice',
     'adv_ducking_level': 'Playback Reduction While Dictating',
 }
 
@@ -149,7 +168,12 @@ def build(owner):
     from .calm_layout import group_page
     from PySide6.QtWidgets import QPushButton
 
-    page = owner.make_page(TITLE, SUBTITLE, BASE, [row for row in ADVANCED if not row[3].startswith("echo_cancellation.")])
+    main = [
+        *_OUTPUT, *_VOICE_FEEDBACK, *_VOICE_PLAYBACK, *_SPEECH_ENGINE,
+        *_AVA_VOICE, *_FEEDBACK_SOUNDS, *_OTHER_APPS_AUDIO,
+    ]
+    advanced = [row for row in ADVANCED if not row[3].startswith("echo_cancellation.")]
+    page = owner.make_page(TITLE, SUBTITLE, main, advanced)
     from .presentation import SettingRow
     # PLACEHOLDER COPY (1015): one guide in the shared page header.
     open_guide = lambda: open_mic_setup_guide(owner.app)
@@ -162,9 +186,11 @@ def build(owner):
         guide_button.clicked.connect(open_guide)
     from samsara.ui.mic_score_qt import open_mic_score
     score_button = QPushButton("Mic score...")
+    score_button.setAccessibleName("Mic score")
     score_button.clicked.connect(lambda: open_mic_score(owner.app))
     from samsara.ui.mic_check_qt import open_mic_check
     check_button = QPushButton("Check mic")
+    check_button.setAccessibleName("Check mic")
     check_button.clicked.connect(lambda: open_mic_check(owner.app))
     controls = [check_button, score_button] if add_guide is not None else [guide_button, check_button, score_button]
     # PLACEHOLDER COPY (1073)
