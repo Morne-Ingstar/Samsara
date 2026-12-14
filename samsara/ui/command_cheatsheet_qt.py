@@ -24,8 +24,8 @@ from time import perf_counter
 from pathlib import Path
 from typing import Callable, List
 
-from PySide6.QtCore import Qt, QTimer, QPoint, QRect, QSignalBlocker, QEvent
-from PySide6.QtGui import QCursor, QPalette, QGuiApplication, QPainter, QFont
+from PySide6.QtCore import Qt, QTimer, QPoint, QRect, QSignalBlocker, QEvent, QObject
+from PySide6.QtGui import QCursor, QPalette, QPainter, QFont
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QListView, QListWidget, QListWidgetItem, QLineEdit, QPushButton,
@@ -564,8 +564,9 @@ class _TitleBar(QWidget):
             self._win.move(e.globalPosition().toPoint() - self._drag_pos)
 
     def mouseReleaseEvent(self, e):
-        if self._drag_pos is not None:
+        if e.button() == Qt.MouseButton.LeftButton and self._drag_pos is not None:
             self._drag_pos = None
+            self._win._refit_on_screen(e.globalPosition().toPoint())
             self._win._save_palette()
 
 
@@ -820,6 +821,9 @@ class _CheatSheetWindow(QMainWindow):
         self._most_used_expanded = False
         self._geom = {"x": None, "y": None, "w": _DEFAULT_W, "h": _DEFAULT_H}
         self._has_opened = False
+        self._screen_connections = ()
+        self._fit_timer = QTimer(self, singleShot=True, interval=0)
+        self._fit_timer.timeout.connect(self._refit_on_screen)
 
         self._load_palette()
         if initial_view is not None:
@@ -832,13 +836,6 @@ class _CheatSheetWindow(QMainWindow):
                 Qt.WindowType.Tool
             )
             self.setWindowOpacity(self._opacity)
-        self.resize(self._geom["w"], self._geom["h"])
-        # The floor is set from the bars themselves once they exist (see the
-        # end of __init__): 280 px let the user drag the window narrower than
-        # its own title, which is how "Command Referen" and "Live here onl"
-        # ended up cut off (queue 78). A layout that cannot fit is a layout
-        # bug, not a reason to shorten the words.
-        self.setMinimumHeight(_MIN_H)
         self.setStyleSheet(_ss())
 
         # ---- Layout ---------------------------------------------------------
@@ -983,11 +980,6 @@ class _CheatSheetWindow(QMainWindow):
         inner.installEventFilter(self)
         self._resize_grip.setVisible(not embedded)
 
-        # Queue 78: the narrowest this window may be is the widest row it
-        # has to draw -- the title bar and the category row, measured, not
-        # guessed. Below this, Qt would clip a label mid-word.
-        self._apply_width_floor()
-
         theme.apply_design_scale(self)
         # The additive guide treatment sets minimum heights plus padding;
         # these fixed controls already include both in their 44-DIP target.
@@ -1016,8 +1008,13 @@ class _CheatSheetWindow(QMainWindow):
         self._instruction.setText(command_instruction(config or {}, self._instruction_app))
 
     def eventFilter(self, watched, event):
-        if watched is self._resize_grip.parentWidget() and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+        event_type = event.type()
+        if watched is self._resize_grip.parentWidget() and event_type in (QEvent.Type.Resize, QEvent.Type.Show):
             self._resize_grip.move(watched.width() - 12, watched.height() - 12)
+        elif watched is self.windowHandle() and event_type in (
+            QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.DevicePixelRatioChange,
+        ):
+            self._fit_timer.start()
         return super().eventFilter(watched, event)
 
     def set_pack_scope(self, pack_ids):
@@ -1287,24 +1284,16 @@ class _CheatSheetWindow(QMainWindow):
             anchor = QRect(origin.mapTo(self._detail_card.parentWidget(), QPoint()), origin.size())
         self._detail_card.open(command, origin, anchor)
 
-    def _apply_width_floor(self):
-        """Minimum width = the widest fixed row's own size hint (queue 78).
-
-        The title bar (name + opacity slider + close) and the category row
-        (label + combo + "Live here only" + hidden count) are the two rows
-        that cannot reflow. Asking them how wide they need to be, rather
-        than hardcoding a number, means the floor follows the type scale:
-        raise TYPE_BODY again and the window simply refuses to be squeezed
-        further instead of clipping a word."""
-        try:
-            need = max(self._title_bar.sizeHint().width(),
+    def _content_width_floor(self):
+        # Keep the title and filter rows legible when the work area permits it.
+        return 2 + max(self._title_bar.sizeHint().width(),
                        self._category_bar.sizeHint().width() + 80 + 32)
-        except Exception:
-            return
-        need += 2                                   # the 1 px border each side
-        self.setMinimumWidth(need)
-        if self.width() < need:
-            self.resize(need, self.height())
+
+    def _apply_width_floor(self):
+        # Context help calls this after inserting its buttons. The floating
+        # window applies the floor once its destination screen is known.
+        if self._embedded:
+            self.setMinimumSize(self._content_width_floor(), _MIN_H)
 
     # ----------------------------------------------------------------
     # Pin
@@ -1365,6 +1354,8 @@ class _CheatSheetWindow(QMainWindow):
                     g = {}
                 try:
                     x, y = int(g["x"]), int(g["y"])
+                    if max(abs(x), abs(y)) >= 2**30:
+                        x = y = None  # Keep invalid coordinates out of Qt's signed rectangles.
                 except (KeyError, TypeError, ValueError, OverflowError):
                     x = y = None
                 try:
@@ -1402,6 +1393,7 @@ class _CheatSheetWindow(QMainWindow):
                 "last_category": self._active_category,
                 "most_used_expanded": self._most_used_expanded,
                 "geometry": {
+                    # Qt widget positions and dimensions are already in DIPs.
                     "x": self.x(), "y": self.y(),
                     "w": self.width(), "h": self.height(),
                 },
@@ -1424,52 +1416,37 @@ class _CheatSheetWindow(QMainWindow):
         if self._embedded:
             return
         initial = not self._has_opened
-        has_saved_position = self._geom["x"] is not None and self._geom["y"] is not None
-        if initial and has_saved_position:
-            self.move(self._geom["x"], self._geom["y"])
-            candidate = QRect(self._geom["x"], self._geom["y"],
-                              self.width(), self.height())
-        elif initial:
-            candidate = QRect()
-        else:
-            candidate = QRect(self.frameGeometry())
-
-        screen = self._screen_for_visible_rect(candidate)
-        saved_rejected = bool(
-            (initial and has_saved_position and screen is None)
-            or (not initial and screen is None)
-        )
-        if screen is None:
-            screen = self._foreground_screen() or QApplication.primaryScreen()
-            if screen is None:
-                screens = QApplication.screens()
-                screen = screens[0] if screens else None
-            if screen is not None:
-                area = screen.availableGeometry()
-                x = area.right() - self.width() - 40
-                y = area.top() + (area.height() - self.height()) // 2
-                self.move(x, y)
-        if screen is not None:
-            screen = self._clamp_to_screen(screen) or screen
-
+        position, size = self.pos(), self.size().toTuple()
+        candidate = self.frameGeometry()
+        if initial:
+            x, y, width, height = (self._geom[key] for key in ("x", "y", "w", "h"))
+            position = QPoint(x, y) if x is not None else None
+            size = width, height
+            # An oversized saved frame must not steer restore onto a neighbour.
+            candidate = (QRect(x, y, min(width, _DEFAULT_W), min(height, _DEFAULT_H))
+                         if position is not None else QRect())
+        screen = QApplication.screenAt(position) if position is not None else None
+        screen = screen or self._screen_for_visible_rect(candidate)
+        saved_rejected = position is not None and screen is None
+        screen = screen or self._foreground_screen() or QApplication.primaryScreen()
+        self._fit_on_screen(screen, None if saved_rejected else position, size)
+        if self._palette_path.exists() and (position != self.pos() or size != self.size().toTuple()):
+            self._save_palette()
+        if initial and (handle := self.windowHandle()) is not None:
+            handle.screenChanged.connect(self._watch_screen)
+            handle.installEventFilter(self)
+            self._watch_screen(handle.screen())
         self._has_opened = True
-        resolved = QApplication.screenAt(self.frameGeometry().center()) or screen
-        screen_name = resolved.name() if resolved is not None else "unknown"
         logger.info(
             "[CHEATSHEET] Opened geometry=(%d,%d,%d,%d) screen=%s "
             "saved_rejected=%s",
-            self.x(), self.y(), self.width(), self.height(), screen_name,
+            self.x(), self.y(), self.width(), self.height(), screen.name() if screen else "unknown",
             saved_rejected,
         )
 
     @staticmethod
     def _screen_for_visible_rect(rect):
-        """Find a current screen containing a substantial part of ``rect``.
-
-        At least one quarter of the frame, with a minimum useful overlap of
-        up to 120x140 DIPs, must remain visible. This rejects stale monitor
-        coordinates while accepting a window that only needs edge-clamping.
-        """
+        """Reject stale positions unless a useful part of the frame remains visible."""
         if rect.isEmpty():
             return None
         minimum_width = max(1, min(120, int(rect.width() * 0.30)))
@@ -1502,25 +1479,45 @@ class _CheatSheetWindow(QMainWindow):
             logger.debug(f"Command Reference foreground-screen lookup failed: {exc}")
             return None
 
-    def _clamp_to_screen(self, screen=None):
-        """Move the window back inside its screen if any part is off-screen.
+    def _watch_screen(self, screen):
+        for connection in self._screen_connections:
+            QObject.disconnect(connection)
+        self._screen_connections = (
+            screen.availableGeometryChanged.connect(self._queue_screen_fit),
+            screen.logicalDotsPerInchChanged.connect(self._queue_screen_fit),
+        ) if screen is not None else ()
+        # Windows can deliver the native move/resize after screenChanged.
+        self._fit_timer.start()
 
-        Frameless windows bypass OS edge-clamping, so this must be called
-        explicitly on every show() to guard against saved off-screen coords.
-        """
-        screen = screen or (
-            QGuiApplication.screenAt(self.frameGeometry().center())
-            or QApplication.primaryScreen()
-        )
+    def _queue_screen_fit(self, _value):
+        self._fit_timer.start()
+
+    def _refit_on_screen(self, drop_point=None):
+        if not self.isVisible() or self._title_bar._drag_pos is not None:
+            return
+        screen = QApplication.screenAt(drop_point) if drop_point is not None else None
+        before = self.geometry()
+        self._fit_on_screen(screen or self.screen(), self.pos(), self.size().toTuple())
+        if drop_point is None and self.geometry() != before:
+            self._save_palette()
+
+    def _fit_on_screen(self, screen, position, size):
         if screen is None:
-            return None
-        w, h = self.width(), self.height()
-        scr = screen.availableGeometry()
-        x = max(scr.left(), min(self.x(), scr.right()  - w))
-        y = max(scr.top(),  min(self.y(), scr.bottom() - h))
-        if x != self.x() or y != self.y():
-            self.move(x, y)
-        return screen
+            return
+        area = screen.availableGeometry()
+        if area.isEmpty():
+            return
+        floor_width = min(self._content_width_floor(), area.width())
+        floor_height = min(_MIN_H, area.height())
+        width = max(floor_width, min(size[0], area.width()))
+        height = max(floor_height, min(size[1], area.height()))
+        self.setMinimumSize(floor_width, floor_height)
+        self.setMaximumSize(area.size())
+        if position is None:
+            position = QPoint(area.right() - width - 40, area.top() + (area.height() - height) // 2)
+        x = max(area.left(), min(position.x(), area.right() + 1 - width))
+        y = max(area.top(), min(position.y(), area.bottom() + 1 - height))
+        self.setGeometry(x, y, width, height)
 
     def closeEvent(self, e):
         self._save_palette()
@@ -1528,6 +1525,7 @@ class _CheatSheetWindow(QMainWindow):
         self.hide()
 
     def hideEvent(self, e):
+        self._title_bar._drag_pos = None
         self._detail_card.dismiss()
         self._save_palette()
         e.accept()

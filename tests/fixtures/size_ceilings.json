@@ -8,7 +8,7 @@
     "samsara/execution_policy.py": 2095,
     "samsara/session_modes.py": 3345,
     "samsara/streaming.py": 3211,
-    "samsara/ui/command_cheatsheet_qt.py": 1533,
+    "samsara/ui/command_cheatsheet_qt.py": 1531,
     "samsara/ui/history_view.py": 1781,
     "samsara/ui/home_qt.py": 2497,
     "samsara/ui/mic_setup_wizard_qt.py": 1551,
