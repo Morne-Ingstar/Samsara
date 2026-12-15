@@ -5,28 +5,30 @@ from samsara.ui.community_links import community_actions
 
 TITLE = "Help"
 SUBTITLE = "Set up, practise and recover when you need to."
+# PLACEHOLDER COPY (1484f): make local actions and browser links easy to tell apart.
 BASE = [
     [
         "Offline manual",
-        "Search chapters and read guides without an Internet connection.",
+        "Search voice commands and guides offline. With Wake word on, say your wake phrase, "
+        "then “I need help with dictating”.",
         "openOfflineManualButton",
         ""
     ],
     [
         "Setup / practice",
-        "Find tutorials and microphone or Ava guides.",
+        "Open the tutorial, microphone and Ava setup, Quick Reference, or offline explanations.",
         "setupGuides",
         ""
     ],
     [
         "Support / problem",
-        "Review diagnostics and get help with a problem.",
+        "Troubleshoot a problem, copy safe diagnostics, or open the live log.",
         "supportChoices",
         ""
     ],
     [
         "Documentation",
-        "Find commands and usage guidance.",
+        "Open Samsara’s online guides in your browser.",
         "openDocumentationButton",
         ""
     ],
@@ -71,6 +73,8 @@ ADVANCED = [
 ]
 
 def build(owner):
+    from .calm_layout import group_page
+
     owner._widgets["communityActions"] = community_actions()
     from samsara.ui.offline_manual import show_manual
     # PLACEHOLDER COPY (1487)
@@ -89,7 +93,13 @@ def build(owner):
     )
     words.setObjectName('featureWords')
     words.setWordWrap(True)
-    page.column.insertWidget(3, words)
+    guide_row = page.base_rows[1]
+    page.base.insertWidget(page.base.indexOf(guide_row) + 1, words)
+    # PLACEHOLDER COPY (1484f)
+    group_page(page, {
+        'openDocumentationButton': 'Online resources',
+        'backupChoices': 'Backup and updates',
+    })
     from samsara.ui.context_help_qt import settings_help
     settings_help(owner, page)
     heading = QLabel('Diagnostics')
