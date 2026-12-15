@@ -8846,6 +8846,48 @@
     },
     {
       "aliases": [
+        "make the text bigger",
+        "samsara zoom in"
+      ],
+      "args": [],
+      "canonical_id": "commands.make_the_text_bigger",
+      "description": "Increase Samsara's interface size by one step.",
+      "examples": [],
+      "kind": "plugin",
+      "object": "the_text_bigger",
+      "pack": "core",
+      "plugin": "commands",
+      "precondition": "",
+      "risk": "ui",
+      "source": "samsara/commands.py:49",
+      "undoable": true,
+      "undoable_source": "declared: reversible (not verified rollback)",
+      "verb": "make",
+      "whole_utterance": false
+    },
+    {
+      "aliases": [
+        "make the text smaller",
+        "samsara zoom out"
+      ],
+      "args": [],
+      "canonical_id": "commands.make_the_text_smaller",
+      "description": "Decrease Samsara's interface size by one step.",
+      "examples": [],
+      "kind": "plugin",
+      "object": "the_text_smaller",
+      "pack": "core",
+      "plugin": "commands",
+      "precondition": "",
+      "risk": "ui",
+      "source": "samsara/commands.py:57",
+      "undoable": true,
+      "undoable_source": "declared: reversible (not verified rollback)",
+      "verb": "make",
+      "whole_utterance": false
+    },
+    {
+      "aliases": [
         "check for update",
         "check for updates",
         "update samsara"

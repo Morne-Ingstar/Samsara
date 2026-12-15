@@ -8,6 +8,7 @@ import difflib
 import json
 import os
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -33,6 +34,40 @@ from .dictation_commands import literal_only, command_payload, accepts_dictation
 from samsara.log import describe_text, safe_exception, get_logger
 
 logger = get_logger(__name__)
+
+
+def _queue_interface_zoom(app, direction):
+    from samsara.ui import qt_runtime
+    from samsara.ui.interface_scale_qt import change_interface_zoom
+
+    if app is None or not qt_runtime.is_alive():
+        return DispatchState.FAILED
+    qt_runtime.post(lambda: change_interface_zoom(app, steps=direction))
+    return DispatchState.QUEUED
+
+
+@_plugin_commands.command('make the text bigger', aliases=['samsara zoom in'],
+                          risk_class='ui', reversible=True, side_effects=['ui'],
+                          whole_utterance=True)
+def _zoom_interface_in(app, remainder=''):
+    """Increase Samsara's interface size by one step."""
+    return _queue_interface_zoom(app, 1)
+
+
+@_plugin_commands.command('make the text smaller', aliases=['samsara zoom out'],
+                          risk_class='ui', reversible=True, side_effects=['ui'],
+                          whole_utterance=True)
+def _zoom_interface_out(app, remainder=''):
+    """Decrease Samsara's interface size by one step."""
+    return _queue_interface_zoom(app, -1)
+
+
+# The same bare phrases operate Windows Magnifier in ordinary matching. An
+# explicit command lane gives the short form to Samsara's own interface.
+_EXPLICIT_INTERFACE_ZOOM = {
+    'zoom in': 'make the text bigger',
+    'zoom out': 'make the text smaller',
+}
 
 # 407: stand-in wording for the owner to edit; only filler may follow a command.
 _NO_ARGUMENT_TAIL_UNITS = (
@@ -162,6 +197,7 @@ class CommandExecutor:
             self.mouse_controller = resources.controller('mouse')
             self.KEY_MAP = resources.key_map
         self.load_commands()
+        _plugin_commands._reinstall_module_commands(sys.modules[__name__])
 
         if plugins_dir is None:
             plugins_dir = Path(__file__).parent.parent / "plugins" / "commands"
@@ -184,6 +220,12 @@ class CommandExecutor:
         if app is not None and resources is None:
             _plugin_commands.start_plugin_services(app)
             self.rebuild_matcher()  # pick up aliases handed off by service hooks
+            from samsara.ui import qt_runtime
+
+            if qt_runtime.is_alive():
+                from samsara.ui.interface_scale_qt import install_interface_zoom
+
+                qt_runtime.post(lambda: install_interface_zoom(app))
 
     # ── Command file I/O ────────────────────────────────────────────────────────
 
@@ -218,6 +260,8 @@ class CommandExecutor:
             matcher.load_builtins(self.commands)
             registry = _plugin_commands._REGISTRY if self._plugin_registry is None else self._plugin_registry
             matcher.load_plugins(registry)
+            if self._plugin_registry is not None:
+                matcher.load_plugins(_plugin_commands._MODULE_ENTRIES.get(__name__, {}))
             matcher.freeze()
             matcher.detect_collisions()
             # Queue 68: scoped commands are evaluated against the foreground
@@ -879,6 +923,11 @@ class CommandExecutor:
         help_result = route_request(self, text, effective_app, command_mode=command_lane(effective_app, force_commands), route=route, generation=generation, capture_path=None if payload is not None else capture_path)
         if help_result is not None:
             return help_result
+
+        interface_zoom = _EXPLICIT_INTERFACE_ZOOM.get(' '.join(word for word, _, _ in view_tokens(text)))
+        if interface_zoom is not None and force_commands:
+            return self.execute_canonical(interface_zoom, effective_app, route=route,
+                                          generation=generation, source_text=text)
 
         # 632: whole selection requests share Ava's filler/quote rules, then
         # enter the normal canonical policy path (also for apply/discard).

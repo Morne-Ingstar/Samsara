@@ -26,7 +26,7 @@ BASE = [
     ],
     [
         "Interface size",
-        "Size text and controls for comfortable use.",
+        "Resize text and controls immediately.",
         "ui_scale_combo",
         "ui_scale"
     ],

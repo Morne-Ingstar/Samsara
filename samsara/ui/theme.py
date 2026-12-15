@@ -27,9 +27,17 @@ import re
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtCore import QEvent, QObject, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QPushButton, QWidget
+
+from samsara.ui.interface_scale_qt import (
+    apply_interface_scale as apply_interface_scale,
+    apply_stylesheet as _apply_interface_stylesheet,
+    interface_scale_factor,
+    restyle_interface_tree as restyle_interface_tree,
+    unscaled_stylesheet as _unscaled_stylesheet,
+)
 
 # Hub chrome (839); additive so Settings' existing scale stays intact.
 HUB_CONTROL_HEIGHT = 34
@@ -471,6 +479,12 @@ def retheme_stylesheet(stylesheet: str) -> str:
     return restyled
 
 
+def retheme_widget_stylesheet(widget):
+    inline = _unscaled_stylesheet(widget)
+    if inline:
+        _set_stylesheet_if_changed(widget, retheme_stylesheet(inline))
+
+
 def _ensure_system_theme_monitor(app=None) -> None:
     """Poll Windows' app-theme preference while the user chose ``system``.
 
@@ -552,9 +566,7 @@ def refresh_all() -> int:
         # Visible detached surfaces may not expose a bespoke apply_theme()
         # hook. Their direct QSS is still a token-expanded snapshot.
         try:
-            inline = widget.styleSheet()
-            if inline:
-                _set_stylesheet_if_changed(widget, retheme_stylesheet(inline))
+            retheme_widget_stylesheet(widget)
         except RuntimeError:
             continue
         hook = getattr(widget, "apply_theme", None)
@@ -696,7 +708,7 @@ def qfont(px: int, family: str = "Segoe UI", weight=None, italic: bool = False):
     from PySide6.QtGui import QFont  # noqa: PLC0415
 
     font = QFont(family)
-    font.setPixelSize(int(px))  # type-floor: exempt -- this IS the helper every caller uses
+    font.setPixelSize(max(1, round(px * interface_scale_factor())))  # type-floor: exempt -- shared helper
     if weight is not None:
         font.setWeight(weight)
     if italic:
@@ -828,12 +840,10 @@ def ghost_button_qss() -> str:
 
 
 def _set_stylesheet_if_changed(widget, sheet):
-    from PySide6.QtWidgets import QApplication
     from samsara.ui.focus_ring import keyboard_stylesheet
     if hasattr(QApplication.instance(), "_samsara_focus_rings"):
         sheet = keyboard_stylesheet(sheet)
-    if widget.styleSheet() != sheet:
-        widget.setStyleSheet(sheet)
+    _apply_interface_stylesheet(widget, sheet, interface_scale_factor())
 
 
 def _style_class(widget, name, sheet=None):
@@ -930,11 +940,10 @@ class _SettingsInputLayout(QObject):
         self.busy = True
         try:
             if isinstance(widget, QPlainTextEdit):
-                original = widget.styleSheet().split('/* Settings input geometry */')[0].rstrip()
+                original = _unscaled_stylesheet(widget).split('/* Settings input geometry */')[0].rstrip()
                 top = getattr(widget, '_settings_document_top', 0)
                 qss = f'\n/* Settings input geometry */\nQPlainTextEdit {{ padding: {top}px {SPACE_1}px 0 {SPACE_1}px; }}'
-                if widget.styleSheet() != original + qss:
-                    widget.setStyleSheet(original + qss)
+                _apply_interface_stylesheet(widget, original + qss, interface_scale_factor())
                 return
             if isinstance(widget, QAbstractSpinBox):
                 selector, top, bottom = 'QAbstractSpinBox', 0, 0
@@ -944,9 +953,10 @@ class _SettingsInputLayout(QObject):
                 selector = 'QComboBox' if isinstance(widget, QComboBox) else 'QPushButton'
                 text = widget.currentText() if isinstance(widget, QComboBox) else widget.text()
                 fm = widget.fontMetrics(); tight = fm.tightBoundingRect(text)
-                bias = 2 * fm.ascent() + 2 * tight.top() + tight.height() - fm.height()
+                bias = round((2 * fm.ascent() + 2 * tight.top() + tight.height() - fm.height())
+                             / interface_scale_factor())
                 top, bottom = max(0, -bias), max(0, bias)
-            original = widget.styleSheet().split('/* Settings input geometry */')[0].rstrip()
+            original = _unscaled_stylesheet(widget).split('/* Settings input geometry */')[0].rstrip()
             field_height = TYPE_BODY + SPACE_2
             margin = max(0, (HIT_TARGET_MIN - field_height) // 2)
             left_padding = SPACE_1
@@ -964,8 +974,7 @@ class _SettingsInputLayout(QObject):
                 qss += 'QAbstractSpinBox QLineEdit { margin: 0; padding: 0; border: none; background: transparent; }'
             from samsara.ui.focus_ring import keyboard_stylesheet
             qss = keyboard_stylesheet(qss)
-            if widget.styleSheet() != original + qss:
-                widget.setStyleSheet(original + qss)
+            _apply_interface_stylesheet(widget, original + qss, interface_scale_factor())
             if isinstance(widget, QAbstractSpinBox) and widget.buttonSymbols() != widget._settings_input_symbols:
                 widget.setButtonSymbols(widget._settings_input_symbols)
         finally:
@@ -994,10 +1003,11 @@ class _SettingsInputLayout(QObject):
                 block = block.next()
             current = getattr(editor, '_settings_document_top', 0)
             top = 0
+            factor = interface_scale_factor()
             if not ink.isEmpty() and ink.height() + 2 * editor.document().documentMargin() < editor.height() - 2:
                 centre = ink.y() + ink.height()/2 + editor.viewport().y()
                 from math import ceil
-                top = max(0, ceil(current + editor.height()/2 - centre))
+                top = max(0, ceil(current + (editor.height()/2 - centre) / factor))
             editor._settings_document_top = top
         finally:
             self.busy = False
@@ -1241,10 +1251,9 @@ def install_app_scrollbars(app=None) -> None:
     from samsara.ui.focus_ring import install
     install(app)
     _ensure_system_theme_monitor(app)
-    current = app.styleSheet() or ""
+    current = _unscaled_stylesheet(app)
     revised = current.split(_SCROLLBAR_MARKER, 1)[0] + _SCROLLBAR_MARKER + SCROLLBAR_QSS
-    if revised != current:
-        app.setStyleSheet(revised)
+    _apply_interface_stylesheet(app, revised, interface_scale_factor())
 
 
 # ---------------------------------------------------------------------------

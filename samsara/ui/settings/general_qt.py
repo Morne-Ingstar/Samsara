@@ -203,16 +203,17 @@ class GeneralPage:
 
         ui_scale_combo = QComboBox()
         ui_scale_combo.addItems(list(UI_SCALE_OPTIONS))
-        ui_scale_combo.setCurrentText(ui_scale_label(
-            self.app.config.get('ui_scale', 1.0)
-        ))
+        ui_scale_combo.setCurrentText(ui_scale_label(self.app.config.get('ui_scale', 1.0)))
+        ui_scale_combo.activated.connect(
+            lambda index: self._select_interface_size(UI_SCALE_OPTIONS[ui_scale_combo.itemText(index)])
+        )
         self._widgets['ui_scale_combo'] = ui_scale_combo
         _add_row(
             accessibility_layout,
             "Interface size",
-            "Scales text, menus, and controls throughout Samsara after restart",
+            "Resize text and controls immediately.",
             ui_scale_combo,
-            width=260,
+            width=None,
         )
 
         # Dark is not universally accessible -- astigmatism, some low-vision
@@ -748,7 +749,6 @@ class GeneralPage:
             updates = {
                 'home': {**(self.app.config.get('home') or {}),
                          'show_recent_words': self._widgets['home_recent_words'].isChecked()},
-                'ui_scale':          UI_SCALE_OPTIONS[self._widgets['ui_scale_combo'].currentText()],
                 'ui':                {**(self.app.config.get('ui') or {}),
                                       'theme': self._widgets['theme_combo'].currentData()},
                 # Merged onto whatever else lives under `accessibility` --
