@@ -7,16 +7,22 @@ from dataclasses import dataclass
 from functools import lru_cache
 import re
 
-from samsara.help_terms import TERMS, PAGE_HELP
+from samsara.help_terms import CHAPTERS, PAGE_HELP, TERMS, chapter_text
 
 
 _STOP = frozenset("a an the i my me do does can could how where what is are s "
                   "there to for of and or in on with it its this that please "
                   "choose settings help".split())
+_CHAPTER_STOP = _STOP - {'settings', 'help'}
+
+_MANUAL_QUESTION = re.compile(
+    r"^(i need help with|how (?:do|can) i|where (?:do i|can i|is|are)|where's)\s+(.+)$"
+)
+_LOCAL_LINK_HELP = {'documentation': 'help', 'discord': 'support', 'support': 'support'}
 
 
-def _tokens(text):
-    return tuple(t for t in re.findall(r"[a-z0-9]+", str(text).casefold()) if t not in _STOP)
+def _tokens(text, stop=_STOP):
+    return tuple(t for t in re.findall(r"[a-z0-9]+", str(text).casefold()) if t not in stop)
 
 
 def short_summary(body):
@@ -72,43 +78,105 @@ def entries():
     return tuple(result)
 
 
-def search(query, *, limit=3):
+@lru_cache(maxsize=1)
+def manual_entries():
+    return tuple(HelpEntry('chapter', key, title, body, aliases)
+                 for key, (title, body, aliases) in CHAPTERS.items())
+
+
+def _exact_heading(entry, words):
+    return any(words == _tokens(name, _CHAPTER_STOP) for name in (entry.title, *entry.aliases))
+
+
+def search(query, *, limit=3, chapters=False):
     """Rank useful lexical matches; generic or unrelated questions get no hit.
 
     Coverage prevents one incidental word in a long question from choosing a
     destination. Stable source order resolves ties; no fuzzy/domain guessing.
     """
-    words = _tokens(query)
+    stop = _CHAPTER_STOP if chapters else _STOP
+    words = _tokens(query, stop)
     wanted = set(words)
     if not wanted:
         return ()
     ranked = []
-    explained_titles = {tuple(_tokens(e.title)) for e in entries() if e.kind in {'term', 'page'}}
-    for entry in entries():
-        title = _tokens(entry.title)
+    source = manual_entries() if chapters else entries()
+    explained_titles = {_tokens(e.title) for e in source if e.kind in {'term', 'page'}}
+    for entry in source:
+        title = _tokens(entry.title, stop)
         if entry.kind == 'place' and title in explained_titles:
             continue
-        body = _tokens(' '.join((entry.body, *entry.aliases)))
+        body = _tokens(' '.join((entry.body, *entry.aliases)), stop)
+        heading_words = set(title)
+        exact = chapters and _exact_heading(entry, words)
         overlap = wanted & set(title + body)
+        if chapters:
+            heading_words.update(_tokens(' '.join(entry.aliases), stop))
+            prefixes = {word for word in wanted if len(word) >= 3
+                        and any(heading.startswith(word) for heading in heading_words)}
+            overlap.update(prefixes)
+            heading_match = bool(prefixes or heading_words & wanted)
+        else:
+            heading_match = bool(title and heading_words <= wanted)
         coverage = len(overlap) / len(wanted)
         if coverage < .5 or not overlap:
             continue
         # A single generic word in body prose is too weak for an answer.
         title_hits = len(wanted & set(title))
-        if len(overlap) < 2 and not (title and set(title) <= wanted):
+        if len(overlap) < 2 and not heading_match:
             continue
         title_phrase = bool(title) and (' ' + ' '.join(title) + ' ') in (' ' + ' '.join(words) + ' ')
         pairs = set(zip(words, words[1:])) & set(zip(body, body[1:]))
         score = coverage * 10 + title_hits * 3 + title_phrase * 5 + min(len(pairs), 3)
+        if exact:
+            score += 30
+            if title == words:
+                score += 5
         ranked.append(RankedEntry(entry, score))
     # Prefer explanations over navigation metadata at equal strength.
-    priority = {'term': 0, 'page': 1, 'quick_reference': 2, 'place': 3}
+    priority = {'term': 0, 'page': 1, 'quick_reference': 2, 'place': 3, 'chapter': 0}
     ranked.sort(key=lambda hit: (-hit.score, priority[hit.entry.kind]))
     return tuple(ranked[:max(0, limit)])
 
 
+def manual_answer(request, intent, *, allow_choices=True):
+    """Resolve a manual chapter, or offer choices when the caller allows it."""
+    chapter_id = _LOCAL_LINK_HELP.get(intent.target)
+    if intent.target == 'hands_free' and intent.topic == 'dictate without holding a key':
+        chapter_id = 'hands-free'
+    if chapter_id:
+        return next(entry for entry in manual_entries() if entry.id == chapter_id)
+    question = _MANUAL_QUESTION.match(request)
+    if intent.target != 'unknown' or question is None:
+        return None
+
+    frame, topic = question.groups()
+    hits = search(topic, chapters=True)
+    words = _tokens(topic, _CHAPTER_STOP)
+    exact = [hit.entry for hit in hits if _exact_heading(hit.entry, words)]
+    if len(exact) == 1:
+        return exact[0]
+    if not allow_choices:
+        return None
+    subjects = {hit.entry.id for hit in hits
+                if set(_tokens(hit.entry.title, _CHAPTER_STOP)) <= set(words)}
+    if frame == 'i need help with' or len(subjects) > 1 or (hits and not search(request)):
+        return HelpEntry('chapter_search', '', 'Offline manual', topic)
+    return None
+
+
 def answer_request(app, request, intent):
     """Called only after 943/608 have admitted a whole help request."""
+    manual = manual_answer(request, intent)
+    if manual is not None:
+        from plugins.commands.core_utils import speak_if_available
+        from samsara.ui.context_help_qt import open_help_entry
+        config = getattr(app, 'config', {})
+        reply = (short_summary(chapter_text(manual.id, config)) if manual.kind == 'chapter'
+                 else 'Choose a chapter in the offline manual.')
+        open_help_entry(app, manual)
+        speak_if_available(app, reply)
+        return True
     definition = re.match(r"^what(?: is|'s)\s+", request)
     if intent.target not in {'unknown', 'confusion'} and not definition:
         return False
@@ -138,6 +206,13 @@ def answer_request(app, request, intent):
 
 def show_entry(app, entry):
     """UI-thread implementation of context_help_qt's single public opener."""
+    if entry.kind in {'chapter', 'chapter_search'}:
+        from samsara.ui.offline_manual import show_manual
+        if entry.kind == 'chapter':
+            show_manual(app, chapter_id=entry.id)
+        else:
+            show_manual(app, query=entry.body)
+        return
     from samsara.help_terms import HelpTerm
     from samsara.ui.context_help_qt import ExplanationCard, HelpController
     if entry.kind == 'quick_reference':

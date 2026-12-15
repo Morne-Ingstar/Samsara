@@ -181,11 +181,19 @@ def test_every_target_dispatches_through_registered_policy(rig, target, monkeypa
     phrase = next(p for p, intent in hi.PHRASES.items() if intent.target == target)
     authorize = Mock(wraps=policy.authorize)
     monkeypatch.setattr(policy, "authorize", authorize)
+    manual = Mock()
+    monkeypatch.setattr("samsara.ui.context_help_qt.open_help_entry", manual)
     result = executor.process_text(phrase, force_commands=True)
     assert result.state is DispatchState.COMPLETED
     assert authorize.call_count == 1
     assert authorize.call_args.args[0].command_id == "what can i say"
-    assert opened == ([] if target == "reference" else [hi.TARGETS[target].place])
+    # 1487: natural help for a web destination opens the local manual.
+    local_chapters = {"documentation": "help", "discord": "support", "support": "support"}
+    if target in local_chapters:
+        assert not opened
+        assert manual.call_args.args[1].id == local_chapters[target]
+    else:
+        assert opened == ([] if target == "reference" else [hi.TARGETS[target].place])
     assert app.cheat_sheet.show_scoped.called == (target == "reference")
 
 

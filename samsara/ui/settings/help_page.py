@@ -1,11 +1,17 @@
 """Help Settings destination, including opt-in local diagnostics."""
 
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy
 from samsara.ui.community_links import community_actions
 
 TITLE = "Help"
 SUBTITLE = "Set up, practise and recover when you need to."
 BASE = [
+    [
+        "Offline manual",
+        "Search chapters and read guides without an Internet connection.",
+        "openOfflineManualButton",
+        ""
+    ],
     [
         "Setup / practice",
         "Find tutorials and microphone or Ava guides.",
@@ -66,7 +72,14 @@ ADVANCED = [
 
 def build(owner):
     owner._widgets["communityActions"] = community_actions()
+    from samsara.ui.offline_manual import show_manual
+    # PLACEHOLDER COPY (1487)
+    manual = QPushButton("Open offline manual")
+    manual.setObjectName("openOfflineManualButton")
+    manual.clicked.connect(lambda: show_manual(owner.app))
+    owner._widgets["openOfflineManualButton"] = manual
     page = owner.make_page(TITLE, SUBTITLE, BASE, ADVANCED)
+    manual.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
     # PLACEHOLDER COPY (1127): one name per way of speaking.
     words = QLabel(
         '<b>Words Samsara uses</b><br>'

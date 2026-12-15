@@ -11,7 +11,7 @@ import re
 # These prefixes advertise discovery through the normal plugin catalog. The
 # command-lane seam handles the full grammar before embedded command matching.
 HELP_PREFIXES = ("how do i", "how can i", "where do i", "help me",
-                 "what is the command to", "is there a way to")
+                 "what is the command to", "is there a way to", "i need help with")
 
 
 @dataclass(frozen=True)
@@ -141,7 +141,7 @@ def match_help(text, *, command_mode):
     if phrase in CONFUSION:
         return HelpIntent("confusion")
     if re.match(r"^(?:how (?:do|can) i|where (?:(?:do|can) i|is|are)|where's|what(?:'s| is) the command to|what(?:'s| is| are| does)|"
-                r"is there a way to|i can't find|show me|i want to|help(?: me| with)?)\s+", phrase):
+                r"is there a way to|i can't find|show me|i want to|i need help with|help(?: me| with)?)\s+", phrase):
         return HelpIntent("unknown", phrase)
     return None
 
@@ -178,12 +178,16 @@ def route_request(executor, text, app, *, command_mode, route, generation, captu
     if any(phrase == normalize(example) for record in records
            for example in record.get("examples", ())):
         return None
-    # Argument-bearing real commands also keep their full utterances, not
-    # just their canonical aliases. Ignore only our new discovery prefixes.
+    # Preserve argument commands except where the broad browser alias
+    # "where is" overlaps a help request with a definite local chapter.
     detail = executor._matcher.match_detail(text)
     if detail is not None:
         matched = " ".join(detail.phrase_tokens)
-        if detail.entry.phrase != "what can i say" or matched not in HELP_PREFIXES:
+        if detail.entry.phrase == "find tab" and matched == "where is":
+            from samsara.help_search import manual_answer
+            if manual_answer(phrase, intent, allow_choices=False) is None:
+                return None
+        elif detail.entry.phrase != "what can i say" or matched not in HELP_PREFIXES:
             return None
     return executor.execute_canonical(
         "what can i say", app, route=route, generation=generation,

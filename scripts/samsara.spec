@@ -215,7 +215,8 @@ if _oww_missing:
         "--fetch-oww-models` before PyInstaller"
     )
 
-# 2c. PySide6.  The app imports only QtCore, QtGui, QtWidgets and QtSvg.
+# 2c. PySide6. QtNetwork provides Windows' network status for the manual's
+# optional web button. Manual chapters ship as Python modules in the PYZ.
 # PyInstaller's Qt hooks follow their DLL dependencies and provide qwindows,
 # qico/qsvg image handlers and the Windows style; collect_all('PySide6') used
 # to also ship WebEngine, QML/Quick, Multimedia, translations and developer
@@ -223,6 +224,7 @@ if _oww_missing:
 pyside6_datas, pyside6_binaries = [], []
 pyside6_hiddenimports = [
     'PySide6', 'PySide6.QtCore', 'PySide6.QtGui', 'PySide6.QtWidgets', 'PySide6.QtSvg',
+    'PySide6.QtNetwork',
 ]
 shiboken6_datas, shiboken6_binaries, shiboken6_hiddenimports = collect_all('shiboken6')
 datas += pyside6_datas + shiboken6_datas
