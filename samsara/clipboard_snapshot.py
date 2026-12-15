@@ -7,13 +7,17 @@ from typing import Dict
 
 
 PREFLIGHT_TIMEOUT_S = 0.5
+RICH_TEXT_PREFLIGHT_TIMEOUT_S = 1.1
+RICH_TEXT_CONSENT = 'paste_rich_text'
 PREFLIGHT_BYTES = 4 * 1024 * 1024
 PREFLIGHT_PING_MS = 150
+RICH_TEXT_PING_MS = 350
 _MAX_IMAGE_PIXELS = 16 * 1024 * 1024
 _NO_PAYLOAD = object()
 _IMAGE_NAMES = {"png", "jfif", "gif", "webp", "image/svg+xml"}
 _VIRTUAL_FILES = {"filegroupdescriptor", "filegroupdescriptorw", "filecontents"}
 _EXCEL_LINKS = {"link source", "link source descriptor", "objectlink", "ownerlink"}
+_RICH_TEXT_NAMES = ("HTML Format", "Rich Text Format")
 
 
 class UnsaveableKind(str, Enum):
@@ -50,6 +54,40 @@ def has_image_format(cb):
                    for name in _IMAGE_NAMES))
 
 
+def rich_text_source(cb):
+    """Recognize a formatted text copy without asking its owner to render."""
+    api = cb._user32
+    if cb.sys.platform != 'win32' or not all(callable(getattr(api, method, None)) for method in (
+            'RegisterClipboardFormatW', 'IsClipboardFormatAvailable', 'GetClipboardOwner')):
+        return None
+    seq = cb.get_clipboard_sequence_number()
+    if seq and api.IsClipboardFormatAvailable(cb.CF_UNICODETEXT) and any(
+            (fmt := api.RegisterClipboardFormatW(name)) and api.IsClipboardFormatAvailable(fmt)
+            for name in _RICH_TEXT_NAMES):
+        return seq, api.GetClipboardOwner()
+    return None
+
+
+def rich_text_timeout(cb, source):
+    """Give only text-family formats a longer render budget in the helper."""
+    api = cb._user32
+    if not api.OpenClipboard(None):
+        return PREFLIGHT_TIMEOUT_S
+    try:
+        if (cb.get_clipboard_sequence_number(), api.GetClipboardOwner()) != source:
+            return PREFLIGHT_TIMEOUT_S
+        allowed = {cb.CF_UNICODETEXT, cb.CF_TEXT, cb.CF_OEMTEXT, cb.CF_LOCALE}
+        allowed.update(api.RegisterClipboardFormatW(name)
+                       for name in (*_RICH_TEXT_NAMES, *cb._FENCED_PRIVATE_CLIPBOARD_FORMATS))
+        fmt = api.EnumClipboardFormats(0)
+        while fmt and fmt in allowed:
+            allowed.remove(fmt)
+            fmt = api.EnumClipboardFormats(fmt)
+        return PREFLIGHT_TIMEOUT_S if fmt else RICH_TEXT_PREFLIGHT_TIMEOUT_S
+    finally:
+        api.CloseClipboard()
+
+
 def _owner_process(cb, owner):
     if owner:
         import psutil
@@ -78,8 +116,13 @@ def read_preflight(cb, deadline):
     # Ping outside OpenClipboard. Win32 enumeration does not tell us which
     # handles are already materialized. GetClipboardData can enter a blocking
     # WM_RENDERFORMAT, so a nonresponding owner cannot safely be probed at all.
-    if owner and (not owner_answers_ping(cb, owner, PREFLIGHT_PING_MS, fail_open=False)
-                  or api.IsHungAppWindow(owner)):
+    # Only a caller that admitted the longer rich-text budget can spend
+    # more than the standard 150 ms ping. An actual hung owner still cannot
+    # reach a payload read, and the worker's absolute deadline is unchanged.
+    remaining = deadline - cb.time.monotonic()
+    ping_ms = RICH_TEXT_PING_MS if remaining > PREFLIGHT_TIMEOUT_S + 0.05 else PREFLIGHT_PING_MS
+    if owner and (api.IsHungAppWindow(owner)
+                  or not owner_answers_ping(cb, owner, ping_ms, fail_open=False)):
         return Unsaveable(kind.HUNG_OWNER)
     if cb.time.monotonic() >= deadline:
         return Unsaveable(kind.TIMEOUT)
@@ -663,7 +706,7 @@ def _stage_fenced_text(cb, text, *, expected_seq=None, expected_owner=None, stat
 
 
 def paste_with_fence(cb, text, paste_delay, restore_delay, before_paste,
-                     delivery_observer, before_stage):
+                     delivery_observer, before_stage, rich_source=None):
     """Send a guarded paste after a complete, read-only clipboard preflight.
 
     before_stage is a repeatable target/cancellation check. When supplied,
@@ -679,6 +722,7 @@ def paste_with_fence(cb, text, paste_delay, restore_delay, before_paste,
 
     with cb.clipboard_lock:
         receipt = cb.recovery.current_attempt()
+        consented = receipt is not None and receipt.mode == RICH_TEXT_CONSENT
         target = cb._paste_target()
         if target is not None:
             from samsara.injection_safety import window_integrity
@@ -691,11 +735,22 @@ def paste_with_fence(cb, text, paste_delay, restore_delay, before_paste,
 
         if not staging_allowed():
             return False
-        saved = cb.preflight_clipboard()
-        if isinstance(saved, Unsaveable) or not saved.source_seq:
-            kind = saved.kind if isinstance(saved, Unsaveable) else UnsaveableKind.UNREADABLE
-            refusal = cb.recovery.unsaveable(kind)
-            return replace(refusal, preflight_refusal=True) if kind != UnsaveableKind.CHANGED else refusal
+        saved = None
+        if consented:
+            if not receipt.sequence:
+                return cb.recovery.unsaveable(UnsaveableKind.CHANGED)
+            owner = cb._user32.GetClipboardOwner()
+            if owner and cb._user32.IsHungAppWindow(owner):
+                return cb.recovery.unsaveable(UnsaveableKind.HUNG_OWNER)
+            source = receipt.sequence, owner
+        else:
+            saved = (cb.preflight_clipboard(rich_source=rich_source) if rich_source
+                     else cb.preflight_clipboard())
+            if isinstance(saved, Unsaveable) or not saved.source_seq:
+                kind = saved.kind if isinstance(saved, Unsaveable) else UnsaveableKind.UNREADABLE
+                refusal = cb.recovery.unsaveable(kind)
+                return replace(refusal, preflight_refusal=True) if kind != UnsaveableKind.CHANGED else refusal
+            source = saved.source_seq, saved.source_owner
 
         published = {}
         restore_handles = {}
@@ -704,10 +759,16 @@ def paste_with_fence(cb, text, paste_delay, restore_delay, before_paste,
                 return False
             # An allocation failure must happen before the original owner
             # is released. Keep the restorable handles through dispatch.
-            restore_payloads = _restore_payloads(cb, saved)
-            restore_handles = _prepare_handles(cb, restore_payloads)
+            restore_payloads = _restore_payloads(cb, saved) if saved is not None else {}
+            try:
+                restore_handles = _prepare_handles(cb, restore_payloads)
+            except OSError:
+                if not rich_source:
+                    raise
+                refusal = cb.recovery.unsaveable(UnsaveableKind.UNREADABLE)
+                return replace(refusal, preflight_refusal=True)
             staged = _stage_fenced_text(
-                cb, text, expected_seq=saved.source_seq, expected_owner=saved.source_owner,
+                cb, text, expected_seq=source[0], expected_owner=source[1],
                 state=published, before_stage=staging_allowed,
             )
             if not staged:
@@ -722,7 +783,8 @@ def paste_with_fence(cb, text, paste_delay, restore_delay, before_paste,
                 return False
             if cb.get_clipboard_sequence_number() != published['seq']:
                 return cb.recovery.unsaveable(UnsaveableKind.CHANGED)
-            outcome = cb.message_paste_to_focused_control()
+            outcome = (cb.DeliveryOutcome.UNVERIFIED if rich_source or consented
+                       else cb.message_paste_to_focused_control())
             if outcome == cb.DeliveryOutcome.NOT_SENT:
                 return False
             if outcome != cb.DeliveryOutcome.CONFIRMED and not getattr(outcome, 'suppress_keystroke', False):
@@ -743,15 +805,18 @@ def paste_with_fence(cb, text, paste_delay, restore_delay, before_paste,
         finally:
             try:
                 if owner := published.get('owner'):
-                    saved.seq = published.get('seq')
-                    saved.transport_owner = owner
                     try:
-                        if not _restore_fenced_clipboard(
-                            cb, saved, prepared=(restore_payloads, restore_handles),
-                        ):
-                            cb.logger.error('[CLIP] Original clipboard restore failed; exact preservation not confirmed')
-                            if receipt is not None:
-                                receipt.restore_failed = True
+                        if saved is None:
+                            receipt.replaced = True
+                        else:
+                            saved.seq = published.get('seq')
+                            saved.transport_owner = owner
+                            if not _restore_fenced_clipboard(
+                                cb, saved, prepared=(restore_payloads, restore_handles),
+                            ):
+                                cb.logger.error('[CLIP] Original clipboard restore failed; exact preservation not confirmed')
+                                if receipt is not None:
+                                    receipt.restore_failed = True
                     finally:
                         cb._user32.DestroyWindow(owner)
             finally:

@@ -37,10 +37,14 @@ ACTUAL_CAPTURE = worker.capture
 
 
 def install_clipboard(d, monkeypatch, case):
-    width, height = DIMENSIONS.get(case, (640, 480))
+    width, height = (4, 2) if case in DIMENSIONS else (640, 480)
     pixels = b'\x24\x75\xcb' * (width * height)
     header = struct.pack('<IiiHHIIiiII', 40, width, height, 1, 24, 0, len(pixels), 0, 0, 0, 0)
     original = {cb.CF_DIB: header + pixels, cb.CF_BITMAP: pixels}
+    if case in DIMENSIONS:
+        # Preflight rejects these at GlobalSize, before it reads or decodes pixels.
+        image_width, image_height = DIMENSIONS[case]
+        d.fake.size_override[cb.CF_DIB] = len(header) + 3 * image_width * image_height
     if case == 'unsupported':
         original[0x0201] = b'synthetic unsupported format'
     d.fake.formats = dict(original)

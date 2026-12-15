@@ -5,7 +5,7 @@ The low-level clipboard snapshot/restore implementation lives in
 typed Unicode delivery, coordinates focus checks, and tracks native undo.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 import ctypes
@@ -24,7 +24,7 @@ from samsara.clipboard import (
     paste_with_preservation,
     type_text_unicode,
 )
-from samsara.clipboard_snapshot import has_image_format
+from samsara.clipboard_snapshot import RICH_TEXT_CONSENT, has_image_format, rich_text_source
 from samsara.constants import CLIPBOARD_PASTE_DELAY, CLIPBOARD_RESTORE_DELAY
 from samsara.handlers import _get_foreground_hwnd
 from samsara.runtime import thread_registry
@@ -42,6 +42,9 @@ TYPED_RECOVERY_OUTCOMES = (DeliveryOutcome.TYPED_NOT_ARRIVED, DeliveryOutcome.TY
 # PLACEHOLDER COPY (986)
 FAILED_DELIVERY = "Text wasn't inserted. Copy your words from History."
 CLIPBOARD_FAILED_DELIVERY = "Clipboard backup failed. Copy your words from History."
+# PLACEHOLDER COPY (1499)
+CLIPBOARD_REPLACEMENT_QUESTION = "Paste anyway and replace what you copied?"
+CLIPBOARD_REPLACEMENT_KEPT = "Text wasn't inserted. Your words are kept in Samsara."
 ELEVATED_TARGET = 'elevated_target'
 # PLACEHOLDER COPY (1474)
 ADMIN_REFUSAL = "Can't type into an Administrator window."
@@ -287,6 +290,61 @@ def paste_ordinary_hold(app, text, *, target_hwnd=None, return_reason=False, **k
         _ordinary_hold_app.reset(token)
 
 
+def _offer_clipboard_replacement(app, text, source, guard, attempt, ordinary_hold):
+    """Bind explicit clipboard-loss consent to this delivery and its editor."""
+    from samsara import execution_policy
+
+    if not guard() or rich_text_source(clipboard) != source:
+        return
+    if execution_policy.pending_operation() is not None:
+        return
+    manager = getattr(app, '_session_mode_manager', None)
+    buffered = manager is not None and getattr(manager, '_clipboard_attempt', None) is attempt
+    draft_key = recovery.draft_key(manager) if buffered else None
+    can_retire_hold = ordinary_hold and not getattr(manager, 'dictate_pending_buffer', '')
+    offer = object()
+    app._clipboard_replacement_offer = offer
+
+    def refusal():
+        if (getattr(app, '_clipboard_replacement_offer', None) is not offer
+                or not guard()
+                or rich_text_source(clipboard) != source
+                or (buffered and (getattr(app, '_session_mode_manager', None) is not manager
+                                  or recovery.draft_key(manager) != draft_key))):
+            return 'clipboard, draft or editor changed'
+        return None
+
+    def keep(_op):
+        if getattr(app, '_clipboard_replacement_offer', None) is offer:
+            app._clipboard_replacement_offer = None
+            app._show_outcome_chip(CLIPBOARD_REPLACEMENT_KEPT, 'warning')
+
+    def approve(op):
+        current_manager = getattr(app, '_session_mode_manager', None)
+        lock = getattr(current_manager, '_dispatch_lock', None)
+        with lock if lock is not None else nullcontext():
+            if refusal() is not None:
+                keep(op)
+                return
+            parked = (can_retire_hold and getattr(current_manager, '_parked_hold', False)
+                      and current_manager.dictate_pending_buffer == text)
+            token = recovery._attempt.set(recovery.Attempt(mode=RICH_TEXT_CONSENT, sequence=source[0]))
+            try:
+                sent = app._paste_preserving_clipboard(text, before_paste=guard)
+            finally:
+                recovery._attempt.reset(token)
+            if sent and (buffered or parked):
+                current_manager.clear_pending_draft()
+                if (controller := getattr(app, 'live_surface', None)) is not None:
+                    controller.sync_draft(current_manager)
+
+    inv = execution_policy.Invocation('replace clipboard for dictation',
+                                      generation=execution_policy.capture_generation(app))
+    execution_policy.stage_pending(app, inv, CLIPBOARD_REPLACEMENT_QUESTION,
+                                   on_approve=approve, on_reject=keep, refusal_guard=refusal)
+    execution_policy.listen_for_confirmation(app, CLIPBOARD_REPLACEMENT_QUESTION)
+
+
 @recovery.scoped_attempt
 def paste_preserving_clipboard(
     app,
@@ -313,6 +371,7 @@ def paste_preserving_clipboard(
     so injected paste callables keep their signatures.
     """
     ordinary_hold = _ordinary_hold_app.get() is app
+    app._clipboard_replacement_offer = None
     if ordinary_hold:
         # Consume before UI callbacks or dispatch can enter another route.
         _ordinary_hold_app.set(None)
@@ -386,9 +445,11 @@ def paste_preserving_clipboard(
     # texts where atomic delivery matters.
     threshold = app.config.get('paste_min_chars', 300)
     explicit_type = attempt is not None and attempt.mode == 'type'
+    explicit_paste = attempt is not None and attempt.mode in ('paste', RICH_TEXT_CONSENT)
+    fenced = fenced or (attempt is not None and attempt.mode == RICH_TEXT_CONSENT)
     _typed_wanted = explicit_type or (not clipboard_only and len(text) < threshold
                      and app._foreground_wants_typed_injection()
-                     and not (attempt is not None and attempt.mode == 'paste'))
+                     and not explicit_paste)
     typed_reason = 'explicit_type_request' if explicit_type else 'under_paste_min_chars'
     if target_guard is not None:
         send_text = type_text_unicode_fn
@@ -417,6 +478,14 @@ def paste_preserving_clipboard(
             target_process=app._flight_foreground_process_name(),
             chars=len(text), result='failed_falling_back_to_clipboard',
         )
+
+    # Finished buffered text with a formatted copy gets the same guarded
+    # transaction as Hold. Streaming partials cannot ask about clipboard loss.
+    rich_source = None
+    if (not clipboard_only and (ordinary_hold or return_delivery_confirmation)
+            and feedback != 'silent' and attempt is not None and attempt.mode == 'normal'):
+        rich_source = rich_text_source(clipboard)
+        fenced = fenced or rich_source is not None
 
     def _capture_target_before_paste(*, typing=False):
         """Compose the caller's focus guard with undo-target capture.
@@ -476,11 +545,12 @@ def paste_preserving_clipboard(
     # by restoring our stale snapshot.
     if fenced:
         paste_target['hwnd'] = get_foreground_hwnd_fn()
-        hold_target = clipboard._paste_target() if ordinary_hold and not clipboard_only else None
+        native_target = clipboard._paste_target() if rich_source or ordinary_hold and not clipboard_only else None
 
         def staging_guard():
             if ((before_paste is not None and not before_paste())
-                    or get_foreground_hwnd_fn() != paste_target['hwnd']):
+                    or get_foreground_hwnd_fn() != paste_target['hwnd']
+                    or (rich_source and not clipboard._paste_target_matches(native_target))):
                 paste_target['abort'] = 'target_changed'
                 return False
             return True
@@ -507,11 +577,12 @@ def paste_preserving_clipboard(
             # Retain the keyword for existing injected delivery callables.
             incomplete_snapshot_fallback=None,
             delivery_observer=lambda outcome: receipt.update(outcome=outcome),
+            **({'rich_source': rich_source} if rich_source else {}),
         )
-        if hold_target and isinstance(paste_ok, Unsaveable) and paste_ok.preflight_refusal:
+        if not rich_source and native_target and isinstance(paste_ok, Unsaveable) and paste_ok.preflight_refusal:
             def hold_guard():
-                return (hold_target[0] == paste_target['hwnd'] and staging_guard()
-                        and clipboard._paste_target_matches(hold_target))
+                return (native_target[0] == paste_target['hwnd'] and staging_guard()
+                        and clipboard._paste_target_matches(native_target))
 
             try:
                 # A failed or timed-out helper may report no formats at all.
@@ -528,7 +599,7 @@ def paste_preserving_clipboard(
             paste_delay=CLIPBOARD_PASTE_DELAY,
             restore_delay=delay,
             before_paste=_capture_target_before_paste,
-            incomplete_snapshot_fallback=None if clipboard_only or (attempt is not None and attempt.mode == 'paste') else _typed_fallback_without_clipboard,
+            incomplete_snapshot_fallback=None if explicit_paste else _typed_fallback_without_clipboard,
             delivery_observer=lambda outcome: receipt.update(outcome=outcome),
             **stage_guard,
         )
@@ -547,7 +618,14 @@ def paste_preserving_clipboard(
     if isinstance(paste_ok, Unsaveable):
         if target is not None and target.reason:
             return _result(False, False)
-        return _result(False, False, paste_ok, reason=paste_ok.kind.value)
+        refused = _result(False, False, paste_ok, reason=paste_ok.kind.value)
+        if rich_source and paste_ok.preflight_refusal and native_target:
+            from samsara.dictation_history import recover_delivery
+            recover_delivery(app, text)
+            _offer_clipboard_replacement(
+                app, text, rich_source, staging_guard, attempt, ordinary_hold,
+            )
+        return refused
     outcome = DeliveryOutcome.NOT_SENT if fenced and not paste_ok else receipt["outcome"]
     # Accept existing boolean observers while the native seam uses three states.
     if isinstance(outcome, bool):
@@ -621,7 +699,13 @@ def show_delivery_result(app, sent, outcome, *, feedback=True):
     attempt = recovery.current_attempt()
     # 986/1167s: one clipboard-loss message replaces the delivery chip and
     # the success sound/flash, so nothing green or audible masks the loss.
-    loss = recovery.loss_message(attempt, sent, outcome)
+    if attempt is not None and attempt.mode == RICH_TEXT_CONSENT and attempt.replaced and not sent:
+        if callable(show := getattr(app, '_show_outcome_chip', None)):
+            # PLACEHOLDER COPY (1499)
+            show("Clipboard replaced. Text wasn't inserted. Your words are kept in Samsara.", 'error')
+        return sent
+    loss = (None if attempt is not None and attempt.mode == RICH_TEXT_CONSENT
+            else recovery.loss_message(attempt, sent, outcome))
     if loss is not None:
         if callable(show := getattr(app, '_show_outcome_chip', None)):
             show(*loss)

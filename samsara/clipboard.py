@@ -1071,16 +1071,28 @@ def _copy_with_image_consent(text, receipt):
     return _copy_private_text_windows(text, receipt)
 
 
-def preflight_clipboard():
+def preflight_clipboard(*, rich_source=None):
     """Read readiness and restorable content without publishing clipboard data."""
     if sys.platform != 'win32':
         # The fallback can see text only. It cannot certify all formats.
         return Unsaveable(UnsaveableKind.COMPLEX)
 
-    from samsara import clipboard_snapshot
-
-    deadline = time.monotonic() + clipboard_snapshot.PREFLIGHT_TIMEOUT_S
-    return clipboard_preflight_worker.capture(sys.modules[__name__], deadline)
+    cb = sys.modules[__name__]
+    started = time.monotonic()
+    timeout = clipboard_snapshot.PREFLIGHT_TIMEOUT_S
+    if rich_source:
+        seq, owner = rich_source
+        if (get_clipboard_sequence_number(), _user32.GetClipboardOwner()) != rich_source:
+            return Unsaveable(UnsaveableKind.CHANGED)
+        if owner and _user32.IsHungAppWindow(owner):
+            return Unsaveable(UnsaveableKind.HUNG_OWNER)
+        timeout = clipboard_snapshot.rich_text_timeout(cb, rich_source)
+        if get_clipboard_sequence_number() != seq:
+            return Unsaveable(UnsaveableKind.CHANGED)
+    saved = clipboard_preflight_worker.capture(cb, started + timeout)
+    if rich_source and not isinstance(saved, Unsaveable) and (saved.source_owner or None) != (owner or None):
+        return Unsaveable(UnsaveableKind.CHANGED)
+    return saved
 
 
 def paste_with_preservation(
@@ -1094,6 +1106,7 @@ def paste_with_preservation(
     *,
     clipboard_fence: bool = False,
     before_stage: Optional[Callable[[], bool]] = None,
+    rich_source=None,
 ) -> bool | Unsaveable:
     """
     Paste text via clipboard while preserving original clipboard content.
@@ -1121,7 +1134,7 @@ def paste_with_preservation(
     if clipboard_fence:
         return clipboard_snapshot.paste_with_fence(
             sys.modules[__name__], text, paste_delay, restore_delay, before_paste,
-            delivery_observer, before_stage,
+            delivery_observer, before_stage, rich_source,
         )
 
     if not HAS_PYPERCLIP:
