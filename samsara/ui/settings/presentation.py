@@ -1,12 +1,13 @@
 """Shared Settings presentation. Copy is provisional per owner-approved 285."""
 from PySide6.QtCore import Qt, QPoint, QRectF, QEvent
-from PySide6.QtGui import QPainter, QPainterPath, QPen, QKeySequence, QShortcut, QColor
+from PySide6.QtGui import QPainter, QPainterPath, QPen, QColor
 from PySide6.QtWidgets import (
-    QWidget, QFrame, QLabel, QPushButton, QComboBox, QListView,
+    QApplication, QWidget, QFrame, QLabel, QPushButton, QComboBox, QListView,
     QHBoxLayout, QVBoxLayout, QGridLayout,
     QScrollArea, QStylePainter, QStyleOptionComboBox, QStyle,
     QTableWidget, QStyledItemDelegate, QHeaderView, QSizePolicy,
 )
+from shiboken6 import isValid
 from samsara.ui import theme
 
 TOOLS_TABLE_MAX_WIDTH = 640
@@ -337,9 +338,7 @@ class HelpButton(QPushButton):
         self.host.show_help()
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Escape:
-            self.host.hide_help()
-        elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
             self.reveal()
         else:
             super().keyPressEvent(event)
@@ -389,9 +388,8 @@ class Disclosure(QWidget):
 
 
 class HelpDocsLink(QLabel):
-    def __init__(self, url, close_help, parent=None):
+    def __init__(self, url, parent=None):
         super().__init__(parent)
-        self.close_help = close_help
         self.setText(f'<a href="{url}" style="color: {theme.ACCENT}; text-decoration: none;">Read more in the docs</a>')
         self.setStyleSheet(
             "QLabel { background: transparent; border: 1px solid transparent;"
@@ -406,12 +404,6 @@ class HelpDocsLink(QLabel):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumHeight(44)
         self.setAccessibleName("Read more in the docs")
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Escape:
-            self.close_help()
-        else:
-            super().keyPressEvent(event)
 
 
 class SettingRow(QFrame):
@@ -466,26 +458,24 @@ class SettingRow(QFrame):
         """Overlay a compact panel without changing the page's row layout."""
         window = self.window()
         previous = getattr(window, '_active_setting_help', None)
-        if previous is not None and previous is not self:
-            previous.hide_help()
+        if previous is not None and previous is not self and isValid(previous):
+            previous.hide_help(restore_focus=False)
         if self.help_panel is None:
             self.help_panel = QFrame(window)
             self.help_panel.setObjectName("helpPanel")
-            escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self.help_panel)
-            escape.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-            escape.activated.connect(self.hide_help)
+            self.destroyed.connect(self.help_panel.deleteLater)
             help_layout = QVBoxLayout(self.help_panel)
             help_layout.setContentsMargins(14, 12, 14, 12)
             help_layout.setSpacing(8)
             self.help_copy = QLabel(self.help_data["why"])
             self.help_copy.setWordWrap(True)
             help_layout.addWidget(self.help_copy)
-            self.help_link = HelpDocsLink(self.help_data["docs"], self.hide_help)
+            self.help_link = HelpDocsLink(self.help_data["docs"])
             help_layout.addWidget(self.help_link)
             close = QPushButton("Close help")
             close.setMinimumHeight(44)
             close.setAccessibleName(f"Close help: {self.title}")
-            close.clicked.connect(self.hide_help)
+            close.clicked.connect(lambda: self.hide_help())
             help_layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
         panel_width = min(480, max(260, self.text.width()))
         self.help_copy.setFixedWidth(panel_width - 28)
@@ -499,18 +489,44 @@ class SettingRow(QFrame):
         if y + self.help_panel.height() > bounds.bottom():
             y = max(bounds.top(), self.help.mapTo(window, QPoint(0, -self.help_panel.height() - 4)).y())
         self.help_panel.move(x, y)
-        window._active_setting_help = self
+        if previous is not self:
+            window._active_setting_help = self
+            QApplication.instance().installEventFilter(self)
         self.help_panel.show()
         self.help_panel.raise_()
 
-    def hide_help(self):
-        if self.help_panel is not None:
-            self.help_panel.hide()
-            if self.help is not None:
-                self.help.setFocus()
-        window = self.window()
+    def hide_help(self, *, restore_focus=True):
+        if self.help_panel is None:
+            return
+        window = self.help_panel.parentWidget()
         if getattr(window, '_active_setting_help', None) is self:
             window._active_setting_help = None
+            QApplication.instance().removeEventFilter(self)
+        self.help_panel.hide()
+        if restore_focus and self.help.isVisible():
+            self.help.setFocus(Qt.FocusReason.ShortcutFocusReason)
+
+    def eventFilter(self, watched, event):
+        event_type = event.type()
+        panel = self.help_panel
+        if event_type == QEvent.Type.Hide and watched in (self, panel, panel.parentWidget()):
+            self.hide_help(restore_focus=False)
+        elif event_type in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            if isinstance(watched, QWidget) and watched is not self.help:
+                # A click ignored by a card child can propagate to the Settings window.
+                inside = (watched.window() is panel.parentWidget()
+                          and panel.rect().contains(panel.mapFromGlobal(event.globalPosition().toPoint())))
+                if not inside:
+                    self.hide_help(restore_focus=False)
+        elif event_type in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
+            if (isinstance(watched, QWidget) and watched.window() is panel.parentWidget()
+                    and event.key() == Qt.Key.Key_Escape and QApplication.activePopupWidget() is None):
+                # Escape closes help before the focused control's shortcut or dialog handler.
+                event.accept()
+                if event_type == QEvent.Type.KeyPress:
+                    self.hide_help()
+                return True
+        return False
 
     def resizeEvent(self, event):
         narrow = event.size().width() < 730
