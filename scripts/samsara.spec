@@ -648,13 +648,15 @@ mouse_exe = EXE(
     debug=False, strip=False, upx=False,
 )
 
-# The reader reuses clipboard definitions, whose delivery-only imports are
-# outside the helper's entry point.
+# PyInstaller follows function-level imports in the shared clipboard code.
+# Exclude delivery-only dependencies that the preflight reader never calls.
 clipboard_analysis = Analysis(
     [str(app_dir / 'samsara' / 'clipboard_preflight_worker.py')],
     pathex=[str(app_dir)], binaries=[], datas=[], hiddenimports=[],
     hookspath=[], runtime_hooks=[], noarchive=False,
     excludes=['samsara.commands', 'samsara.paste', 'samsara.session_modes', 'samsara.ui',
+              'samsara.live_surface', 'samsara.dictation_history', 'samsara.delivery_verify',
+              'samsara.recent_privacy', 'samsara.flight_recorder',
               'PySide6', 'pyautogui', 'pyperclip', 'numpy'],
 )
 clipboard_exe = EXE(
