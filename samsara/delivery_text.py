@@ -5,6 +5,7 @@ import re
 import unicodedata
 
 from samsara.cleanup import clean_text
+from samsara.formatting_tokens import apply_formatting_tokens_if_enabled, continues_period_noun
 from samsara.smart_corrections import smart_correct
 
 
@@ -71,14 +72,23 @@ class SessionTextDelivery:
             return formatted
         formatted = app.process_transcription(text)
         mode = 'verbatim' if getattr(app, '_skip_cleanup', False) else app.config.get('cleanup_mode', 'clean')
-        formatted = clean_text(formatted, mode=mode)
+        cleaned = clean_text(formatted, mode=mode)
+        if draft and not any(map(str.isalnum, cleaned)) and any(map(str.isalnum, formatted)):
+            return ''
+        formatted = cleaned
         if app.config.get('smart_corrections', {}).get('modes', {}).get('wake', True):
             formatted = smart_correct(formatted, app)
         if not draft and app.config.get('add_trailing_space', True):
             formatted += ' '
-        formatted = app._apply_formatting_tokens(formatted)
+        manager = getattr(app, '_session_mode_manager', None) if draft else None
+        pending = getattr(manager, 'dictate_pending_buffer', '')
+        if pending and continues_period_noun(pending, formatted):
+            enabled = app.config.get('formatting_tokens', {}).get('enabled', True)
+            formatted = apply_formatting_tokens_if_enabled(
+                formatted, enabled, preserve_leading_period=True)
+        else:
+            formatted = app._apply_formatting_tokens(formatted)
         if draft and mode != 'verbatim':
-            pending = getattr(getattr(app, '_session_mode_manager', None), 'dictate_pending_buffer', '')
             fragment = len((pending + ' ' + text).split()) <= 3
             single_line = fragment or self.single_line_probe() is True
             if single_line:

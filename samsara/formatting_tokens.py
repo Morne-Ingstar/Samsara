@@ -160,12 +160,26 @@ TRAILING_WRAPS = (
 )
 _WRAPS = {trigger: (before, after) for trigger, before, after in TRAILING_WRAPS}
 
+# These modifiers make a following "period" a noun in dictated prose.
+_PERIOD_MODIFIER = (
+    r"\b(?:a|the|that|this|one|every|each|another|no|single|long|short|same|first|last)"
+)
+_PERIOD_MODIFIER_AT_END = re.compile(_PERIOD_MODIFIER + r"\Z", re.IGNORECASE)
+_LEADING_PERIOD_IN_PROSE = re.compile(r"period\b[\s.,!?;:]+\w", re.IGNORECASE)
+
+
+def continues_period_noun(pending: str, chunk: str) -> bool:
+    """Recognize a pause between a modifier and its noun in draft prose."""
+    return (bool(_LEADING_PERIOD_IN_PROSE.match(chunk))
+            and bool(_PERIOD_MODIFIER_AT_END.search(pending.rstrip())))
+
 
 def _build_master_pattern() -> "re.Pattern[str]":
     alternatives = "|".join(
         rf"\b{re.escape(phrase)}\b" for phrase, _ in _SIMPLE_TOKENS
     )
-    return re.compile(alternatives, re.IGNORECASE)
+    noun = rf"(?P<period_noun>{_PERIOD_MODIFIER}\s+period\b)"
+    return re.compile(f"{noun}|{alternatives}", re.IGNORECASE)
 
 
 _MASTER_PATTERN = _build_master_pattern()
@@ -214,13 +228,16 @@ def _wrap(body: str, trigger: str, tail: str) -> str:
     return f"{prefix}{before}{core}{after}{suffix}{tail}"
 
 
-def _substitute(text: str) -> str:
+def _substitute(text: str, *, preserve_leading_period: bool = False) -> str:
     """Inline token substitution (see the module docstring). Identity
     fast-path: text with no matches is returned unchanged (same object)."""
     if not text:
         return text
 
-    matches = list(_MASTER_PATTERN.finditer(text))
+    matches = [match for match in _MASTER_PATTERN.finditer(text)
+               if match.lastgroup != 'period_noun'
+               and not (preserve_leading_period and match.start() == 0
+                        and match[0].lower() == 'period')]
     if not matches:
         return text
 
@@ -273,7 +290,7 @@ def _substitute(text: str) -> str:
     return "".join(out)
 
 
-def apply_formatting_tokens(text: str) -> str:
+def apply_formatting_tokens(text: str, *, preserve_leading_period: bool = False) -> str:
     """Substitute spoken formatting tokens with literal formatting chars,
     then apply a trailing wrap modifier if the utterance ends with one.
 
@@ -282,6 +299,9 @@ def apply_formatting_tokens(text: str) -> str:
     "hello new line world" becomes "hello\\nworld". Opening tokens remove the
     space after them and closing tokens the space before them, so
     "he said open quote hello close quote" becomes 'he said "hello"'.
+
+    "Period" after a noun modifier stays a word. Draft preparation can also
+    preserve a leading noun when the modifier was in the preceding chunk.
 
     Trailing modifier ORDER: the inline tokens are substituted in the rest of
     the text first, and the wrap goes around that result last -- minus its
@@ -306,21 +326,24 @@ def apply_formatting_tokens(text: str) -> str:
 
     trailing = _TRAILING_PATTERN.search(text)
     if trailing is None or not text[:trailing.start()].strip():
-        return _substitute(text)
+        return _substitute(text, preserve_leading_period=preserve_leading_period)
 
     # Only the whitespace RUN at the very end of the trigger's tail survives;
     # the punctuation in front of it is part of the trigger.
     tail = trailing.group("tail")
-    return _wrap(_substitute(text[:trailing.start()]),
+    return _wrap(_substitute(text[:trailing.start()],
+                             preserve_leading_period=preserve_leading_period),
                  trailing.group(1),
                  tail[len(tail.rstrip()):])
 
 
-def apply_formatting_tokens_if_enabled(text: str, enabled: bool) -> str:
+def apply_formatting_tokens_if_enabled(
+    text: str, enabled: bool, *, preserve_leading_period: bool = False,
+) -> str:
     """Thin gate for delivery sites: skip the call entirely when disabled.
     Kept separate from apply_formatting_tokens so that function stays a
     pure, config-free text transform; callers resolve `enabled` from
     config themselves (formatting_tokens.enabled)."""
     if not enabled:
         return text
-    return apply_formatting_tokens(text)
+    return apply_formatting_tokens(text, preserve_leading_period=preserve_leading_period)
