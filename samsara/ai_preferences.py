@@ -433,6 +433,16 @@ def effective_state(config: dict, feature: str, *, provider_route: str | None = 
         return EffectiveState("setup-pending", "Ollama must be running on this computer; check Settings > Ava / Cloud.", provider)
     record = _section(config, "ava").get("consent")
     if not consent_covers(record, features=(feature,), provider=provider, cloud=policy == "cloud"):
+        if feature == "editing" and effective_state(
+            config, "ava", provider_route=provider_route, ready=ready,
+            resolved_addresses=resolved_addresses,
+        ).allowed:
+            return EffectiveState(
+                "setup-pending",
+                "Voice editing is not approved for this provider yet. "
+                "Choose Review and accept in Settings > Ava.",
+                provider,
+            )
         return EffectiveState("setup-pending", "Ava needs consent for this provider; turn on Ava in Settings > Ava / Cloud.", provider)
     provider_config = _section(config, "ollama" if policy == "local" else "cloud_llm")
     if provider_config.get("enabled") is not True:
