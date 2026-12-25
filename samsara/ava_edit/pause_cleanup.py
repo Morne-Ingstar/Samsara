@@ -33,6 +33,7 @@ _AUXILIARIES = frozenset(
 _FINITE_AUXILIARIES = _AUXILIARIES - {"be", "been", "being"}
 _BARE_AUXILIARIES = frozenset({"be", "do", "have"})
 _MODALS = frozenset("will would can could should shall may might must".split())
+_DO_AUXILIARIES = frozenset({"do", "does", "did"})
 _ADVERBS = frozenset(
     "actually really still already always never only also finally just even often sometimes".split())
 _HESITATIONS = frozenset({"uh", "um"})
@@ -45,6 +46,7 @@ _UNFINISHED_ENDINGS = (
     (_DETERMINERS - {"this", "that", "these", "those", "his", "her"})
     | (_PREPOSITIONS - _ADVERBIAL_PREPOSITIONS)
     | (_COORDINATORS - {"so", "yet"})
+    | {"let's"}
 )
 _REPLIES = frozenset("yes no okay ok thanks hello goodbye fine sure right stop cancel".split())
 _SIGN_OFFS = frozenset({"over", "done", "end"})
@@ -71,30 +73,32 @@ _NAME_CONTEXT = frozenset("called met named".split())
 _INFINITIVE_CONTEXT = frozenset(
     "choose decide expect have hope learn like need plan promise seem start tend try want".split())
 # Compact fallback for installations missing the inflection dictionary.
-# Each row follows the common base, present singular, and past forms.
+# Each row follows the base, present singular, past, and optional present participle.
 _BUILTIN_VERBS = (
-    "arrive arrives arrived", "ask asks asked", "buy buys bought", "call calls called",
+    "add adds added", "arrive arrives arrived", "ask asks asked", "buy buys bought", "call calls called",
     "check checks checked", "choose chooses chose", "decide decides decided",
-    "discuss discusses discussed", "feel feels felt", "finish finishes finished",
+    "discuss discusses discussed", "feel feels felt", "find finds found", "finish finishes finished",
     "fix fixes fixed", "get gets got", "go goes went", "hear hears heard",
     "help helps helped", "hurt hurts hurt", "know knows knew", "leave leaves left",
-    "let lets let", "like likes liked", "live lives lived", "make makes made", "meet meets met",
+    "let lets let", "like likes liked", "live lives lived", "look looks looked", "make makes made", "meet meets met",
     "need needs needed", "see sees saw", "say says said", "stay stays stayed",
     "stop stops stopped", "tell tells told", "think thinks thought", "try tries tried",
-    "use uses used", "want wants wanted", "watch watches watched", "work works worked",
+    "use uses used", "want wants wanted", "watch watches watched", "work works worked working",
 )
 _BUILTIN_FORMS = {}
 for _row in _BUILTIN_VERBS:
-    _base, _present, _past = _row.split()
+    _base, _present, _past, *_progressive = _row.split()
     for _form, _tags in ((_base, {"VB", "VBP"}), (_present, {"VBZ"}), (_past, {"VBD"})):
         _BUILTIN_FORMS.setdefault(_form, (_base, set()))[1].update(_tags)
+    for _form in _progressive:
+        _BUILTIN_FORMS[_form] = (_base, {"VBG"})
 
 _CLOSED_CLASS = (_PREPOSITIONS | _SUBORDINATORS | _COORDINATORS | _DETERMINERS
                  | _SUBJECTS | _OBJECT_PRONOUNS | _AUXILIARIES | _RELATIVES
                  | frozenset("all any both either everything hers himself itself mine neither nobody "
                              "none nothing one oneself ourselves ours some somebody someone something "
                              "theirs themselves what yours yourself yourselves".split()))
-_FUNCTION_WORDS = _CLOSED_CLASS | _ADVERBS | {"instead", "then"}
+_FUNCTION_WORDS = _CLOSED_CLASS | _ADVERBS | {"instead", "let's", "then"}
 _BUILTIN_COMMON = _HESITATIONS | frozenset(
     "actually available being clinic done instead pausing pauses pause cleanup dictation "
     "ready reviewed someone store working".split())
@@ -117,6 +121,7 @@ _COMMAND = re.compile(
 _BOUNDARY = re.compile(r"([ \t]*(?:\.{3,}|\u2026)[ \t]*|(?<!\.)\.(?!\.)[ \t]+)")
 _HARD_BOUNDARY = re.compile(r"[.!?:;\u2026]")
 _ELLIPSIS = re.compile(r"\.{3,}|\u2026")
+_REPEATED_DOTS = re.compile(r"(?:\.+|\u2026)(?:[ \t]+(?:\.+|\u2026))+")
 _PERSON_CONTRACTION = re.compile(
     r"(?:i'm|\w+'(?:re|ve|ll|d)|(?:it|that|he|she|there)'s|\w+n't)")
 
@@ -132,6 +137,8 @@ def _subject(word):
 @lru_cache(maxsize=4096)
 def _lemmas(word):
     if getAllLemmas is None:
+        if word == "draft":
+            return {"NOUN": (word,)}
         entry = _BUILTIN_FORMS.get(word)
         return {"VERB": (entry[0],)} if entry else {}
     return getAllLemmas(word)
@@ -320,9 +327,16 @@ def _open_clause(previous):
 
 def _takes_bare_verb(previous):
     ending = previous[-1]
-    if ending == "to" or len(previous) > 1 and previous[-2] == "to" and ending in _ADVERBS:
+    if ending in {"let's", "to"}:
         return True
-    return (len(previous) > 1 and ending in _OBJECT_PRONOUNS
+    if len(previous) < 2:
+        return False
+    before = previous[-2]
+    if before == "to":
+        return ending in _ADVERBS
+    if _question_auxiliary(ending) in _MODALS | _DO_AUXILIARIES:
+        return not (before in _ADVERBS and previous[-3:-2] == ["to"])
+    return (ending in _OBJECT_PRONOUNS
             and _OBJECT_INFINITIVE.intersection(_lemmas(previous[-2]).get("VERB", ())))
 
 
@@ -371,6 +385,26 @@ def _subject_predicate(previous, following):
     return plural and "VBP" in forms
 
 
+def _participial_modifier(previous, following, right):
+    first = following[0]
+    forms = _verb_forms(first)
+    if "VBG" not in forms:
+        # The dictionary can list a shared regular past and participle only as VBD.
+        past_participle = "VBN" in forms or "VBD" in forms and first.endswith("ed")
+        if (not past_participle or "VB" in forms
+                or len(following) > 1 and following[1] in _OBJECT_PRONOUNS
+                or _SPEECH_VERBS.intersection(_lemmas(first).get("VERB", ()))):
+            return False
+    if any(_main_clause(part, _words(part, _CLAUSE_WORD)) for part in right.split(",")[1:]):
+        return False
+    if _noun_phrase(previous):
+        return True
+    # A noun phrase can also be the object at the end of a longer clause.
+    start = next((index for index in range(len(previous) - 2, -1, -1)
+                  if previous[index] in _DETERMINERS), len(previous))
+    return _noun_phrase(previous[start:])
+
+
 def _join(left, right, *, ellipsis):
     previous, following = _words(left), _words(right)
     if not previous or not following or right.endswith(("?", "!")) or _COMMAND.match(right):
@@ -388,7 +422,10 @@ def _join(left, right, *, ellipsis):
             return None
     if _fronted_clause(right):
         return None
+    if len(previous) == 1 and ending in {"although", "because", "if"}:
+        return " "
     open_clause = _open_clause(previous)
+    takes_bare_verb = _takes_bare_verb(previous)
     # A stranded article, preposition, coordinator or auxiliary can make
     # the next fragment look like a sentence ("the. Store and ..."). Let
     # the existing pause rules evaluate those continuations. Lexical verbs
@@ -404,11 +441,11 @@ def _join(left, right, *, ellipsis):
                                           or _imperative(left_clause)):
             if _main_clause(right, right_clause) and not open_clause:
                 return None
-            # A lowercase bare verb can be a dictated continuation. Look
-            # for a determiner after the verb or an explicit request marker.
+            # Keep plausible commands after a complete clause. An open
+            # verb complement licenses the same bare form mid-sentence.
             imperative_cue = (right[0].isupper() or first in {"please", "don't"}
                               or len(right_clause) > 1 and right_clause[1] in _DETERMINERS)
-            if imperative_cue and _imperative(right_clause) and not _takes_bare_verb(previous):
+            if imperative_cue and _imperative(right_clause) and not takes_bare_verb:
                 return None
     # A fronted dependent clause can attach to its main clause. Once it has
     # a main clause, only an open complement or a participial aside fits.
@@ -425,9 +462,10 @@ def _join(left, right, *, ellipsis):
         continuation = _ellipsis_continuation(previous, following)
         if continuation:
             return continuation
-    if (len(previous) > 1 and previous[-2] == "to" and ending in _ADVERBS
-            and "VB" in _verb_forms(first)):
-        return " "
+    if takes_bare_verb:
+        verb = next((word for word in following if word not in _ADVERBS | {"not"}), "")
+        if verb in _BARE_AUXILIARIES or "VB" in _verb_forms(verb):
+            return " "
 
     dependent = (first in _SUBORDINATORS | _RELATIVES | _PREPOSITIONS
                  or following[:2] == ["instead", "of"])
@@ -444,6 +482,8 @@ def _join(left, right, *, ellipsis):
     if (last_item[1] and len(following) > 2 and following[1] in _OBJECT_PRONOUNS
             and "VBZ" in _verb_forms(first) and _words(last_item[2])[:2] == following[:2]):
         return ", "
+    if _participial_modifier(previous, following, right):
+        return " "
     if not ellipsis and right[0].islower():
         return " "
 
@@ -468,6 +508,9 @@ def _join(left, right, *, ellipsis):
 
     # A candidate object has no independent predicate. The verb immediately
     # before the break must actually be in a verb position in the left clause.
+    if (len(previous) > 2 and previous[-2] in _DO_AUXILIARIES and "VB" in _verb_forms(ending)
+            and first in _DETERMINERS and _noun_phrase(following)):
+        return " "
     if complete and _verb(ending) and following != ["the", "end"]:
         after_infinitive = (previous[-2] == "to"
                             or previous[-2] in _MODALS | {"gonna", "wanna"})
@@ -484,9 +527,12 @@ def _title_word(word):
     return len(word) > 1 and word.isalpha() and word.istitle()
 
 
-def _governed_infinitive(word, before, governor):
-    return (before == "to" and "VB" in _verb_forms(word)
-            and _INFINITIVE_CONTEXT.intersection(_lemmas(governor).get("VERB", ())))
+def _governed_bare_verb(word, before, governor):
+    if "VB" not in _verb_forms(word):
+        return False
+    if before == "to":
+        return bool(_INFINITIVE_CONTEXT.intersection(_lemmas(governor).get("VERB", ())))
+    return _takes_bare_verb([governor, before] if governor else [before])
 
 
 def _original_capitals(line):
@@ -497,14 +543,15 @@ def _original_capitals(line):
     for index, match in enumerate(matches):
         word = match[0]
         folded = words[index]
-        if len(word) < 2 or not word[0].isupper() or not word[1:].islower():
+        if folded == "let's" or len(word) < 2 or not word[0].isupper() or not word[1:].islower():
             continue
         previous = matches[index - 1] if index else None
         between = line[previous.end() if previous else 0:match.start()]
         if previous and between.isspace() and _title_word(previous[0]) and _title_word(word):
             head = words[index - 1]
-            infinitive = index >= 3 and _governed_infinitive(head, words[index - 2], words[index - 3])
-            if head not in _FUNCTION_WORDS and not infinitive:
+            governor = words[index - 3] if index >= 3 else ""
+            governed = index >= 2 and _governed_bare_verb(head, words[index - 2], governor)
+            if head not in _FUNCTION_WORDS and not governed:
                 protected.add(head)
                 if folded not in _CLOSED_CLASS:
                     protected.add(folded)
@@ -547,11 +594,12 @@ def _lowercase(line, protected, marker):
         tail = re.match(r"[ \t]+([^\W\d_]+)", line[match.end():])
         if ((previous not in _FUNCTION_WORDS or previous == "will" and not _subject(before)) and tail
                 and _title_word(tail[1]) and tail[1].lower() not in _FUNCTION_WORDS
-                and not _governed_infinitive(previous, before, before_link)):
+                and not _governed_bare_verb(previous, before, before_link)):
             return word
         if previous in {"will", "rose"} and before in _COORDINATORS and before_link in protected:
             return word
-        if (previous.partition("'")[0] in _FUNCTION_WORDS or _PERSON_CONTRACTION.fullmatch(previous)
+        if (previous in _FUNCTION_WORDS or previous.partition("'")[0] in _FUNCTION_WORDS
+                or _PERSON_CONTRACTION.fullmatch(previous)
                 or previous in _BUILTIN_COMMON or _lemmas(previous)):
             return word.lower()
         return word
@@ -581,6 +629,7 @@ def repair(text, vocabulary=()):
 
         line = _LITERAL.sub(mask, line)
         line = re.sub(r"(?<=\S)[ \t]{2,}(?=\S)", " ", line)
+        line = _REPEATED_DOTS.sub(lambda match: "..." if _ELLIPSIS.search(match[0]) else ".", line)
         while True:
             parts = _BOUNDARY.split(line)
             result = parts[0]
