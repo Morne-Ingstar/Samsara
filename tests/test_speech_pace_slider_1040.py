@@ -17,8 +17,9 @@ from tests.test_settings_pages import _StubApp, _schema_defaults
 
 @pytest.mark.parametrize('name,seconds,expected', [
     ('standard', 2, [.65, 2, 1, 5, .3]),
-    ('relaxed', 5, [.65, 5, 2.5, 10, .2]),
-    ('unhurried', 8, [.65, 8, 4, 15, .1]),
+    # 1521b: the two slower stops extend Hands-Free Dictate chunk timing.
+    ('relaxed', 5, [1.8, 5, 2.5, 10, .2]),
+    ('unhurried', 8, [3.0, 8, 4, 15, .1]),
 ])
 def test_stops_reproduce_legacy_outputs_without_double_scaling(name, seconds, expected):
     old = _schema_defaults()
@@ -44,8 +45,8 @@ def test_entire_slider_curve_is_bounded_and_directionally_monotonic():
                 else:
                     assert value >= previous[key] - 1e-12
         previous = values
-    # 743 deliberately kept chunk timing flat at preset stops for responsive controls.
-    assert pace.derived_values(8)['command_mode.dictate_utterance_silence_s'] == .65
+    # 1521b: Unhurried now gives Hands-Free Dictate a 3-second chunk pause.
+    assert pace.derived_values(8)['command_mode.dictate_utterance_silence_s'] == 3.0
 
 
 @pytest.mark.parametrize('silence', [1.37, 3.26, 9.0])

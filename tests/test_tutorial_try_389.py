@@ -232,9 +232,10 @@ def test_pace_keep_uses_named_config_setter_and_preserves_other_keys(build):
     select(page.pace, 'unhurried')
     page.keep('pace')
     # 1040 persists the seconds key and all five derived timings together.
+    # 1521b: keeping Unhurried now persists its 3-second Hands-Free pause.
     app.update_config_and_save.assert_called_once_with({
         'accessibility': {'speech_pace': 'unhurried', 'speech_pause_s': 8., 'other': 'preserved'},
-        'command_mode': {'dictate_utterance_silence_s': .65},
+        'command_mode': {'dictate_utterance_silence_s': 3.0},
         'wake_word_config': {'quick_silence_timeout': 4., 'audio': {'wake_command_timeout': 15.}},
         'silence_threshold': 8., 'min_speech_duration': .1})
     assert app.config['tts'] == before['tts']
@@ -384,11 +385,12 @@ def test_pace_seconds_follow_real_profile_and_current_baseline(build):
     _, page, _ = build(config={'silence_threshold': 3})
     select(page.pace, 'relaxed')
     # 1040: explicitly moving selects the shared curve; the old 3 s baseline is archived.
+    # 1521b: the clear gap follows the slower stops' longer Hands-Free pause.
     assert page.pace_description.text() == ('Continuous dictation waits 5 seconds after speech.'
-                                            ' Commands need a clear gap of 1 second.')
+                                            ' Commands need a clear gap of 2.7 seconds.')
     select(page.pace, 'unhurried')
     assert page.pace_description.text() == ('Continuous dictation waits 8 seconds after speech.'
-                                            ' Commands need a clear gap of 1 second.')
+                                            ' Commands need a clear gap of 4.5 seconds.')
 
 
 @pytest.mark.parametrize('config,expected', [

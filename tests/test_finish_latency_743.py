@@ -135,7 +135,9 @@ def preview_fixture(pace='standard', word='finish', *, buffered=True, mode=sm.Se
 
 @pytest.mark.parametrize('pace', ('standard', 'relaxed', 'unhurried'))
 def test_commit_partial_closes_at_400ms_and_regular_chunk_at_650ms(monkeypatch, pace):
-    for word, threshold in [('finish', 0.4), ('finish the report', 0.65)]:
+    # 1521b: 650 ms is the Standard chunk pause. The quick close still applies at every pace.
+    chunk_s = {'standard': 0.65, 'relaxed': 1.8, 'unhurried': 3.0}[pace]
+    for word, threshold in [('finish', 0.4), ('finish the report', chunk_s)]:
         consumer, app, _ = preview_fixture(pace, word)
         now, flushed = [100 + threshold - 0.01], []
         monkeypatch.setattr(wake, 'time', SimpleNamespace(time=lambda: now[0],

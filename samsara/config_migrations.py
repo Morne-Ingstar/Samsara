@@ -43,6 +43,9 @@ def migrate_loaded_config(self, default_config):
         self._migrate_recording_media_mode()
         if migrate_idle_duck_level(self.config):
             self.save_config()
+        from samsara.speech_pace import migrate_saved_chunk_pause
+        if migrate_saved_chunk_pause(self.config):
+            self.save_config()
         from samsara.config_schema import migrate_removed_settings
         if migrate_removed_settings(self.config):
             self.save_config()

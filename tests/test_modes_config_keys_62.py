@@ -87,7 +87,9 @@ def test_every_new_control_round_trips_through_apply_and_reload(qapp, monkeypatc
 
     cm = app.config['command_mode']
     assert cm['utterance_silence_s'] == 1.35
-    assert cm['dictate_utterance_silence_s'] == pytest.approx(.65)
+    # 1521b: the 3.75-second slider position interpolates the Hands-Free pause.
+    expected_chunk_s = pytest.approx(1.3208333333333333)
+    assert cm['dictate_utterance_silence_s'] == expected_chunk_s
     assert app.config['accessibility']['speech_pause_s'] == 3.75
     assert app.config['accessibility']['speech_pace'] == 'custom'
     assert app.config['silence_threshold'] == pytest.approx(3.75)
@@ -103,7 +105,7 @@ def test_every_new_control_round_trips_through_apply_and_reload(qapp, monkeypatc
     assert win2._widgets['cmd_utterance_silence'].value() == pytest.approx(1.35)
     assert win2._widgets['speech_pace'].seconds() == 3.75
     assert win2._widgets['speech_pace'].currentData() == 'custom'
-    assert win2._collect_destination_updates({})['command_mode']['dictate_utterance_silence_s'] == pytest.approx(.65)
+    assert win2._collect_destination_updates({})['command_mode']['dictate_utterance_silence_s'] == expected_chunk_s
     assert win2._widgets['cmd_exit_earcon'].isChecked() is False
     assert win2._widgets['cmd_matching_enabled'].isChecked() is True
     assert win2._widgets['cmd_abort_phrases'].toPlainText() == "that's all folks\ndone for now"

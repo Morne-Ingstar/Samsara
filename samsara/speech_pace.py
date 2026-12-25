@@ -18,20 +18,23 @@ UNHURRIED = "unhurried"
 CUSTOM = "custom"
 PROFILES = (STANDARD, RELAXED, UNHURRIED, CUSTOM)
 
+_CHUNK_KEY = "command_mode.dictate_utterance_silence_s"
+_STANDARD_CHUNK_S = 0.65
+
 # Long pauses need room; a one-word utterance needs a lower admission floor.
 _RULES = {
-    RELAXED: {"chunk": 1.0, "silence": 2.5, "wake": 2.0, "minimum": 2 / 3},
-    UNHURRIED: {"chunk": 1.0, "silence": 4.0, "wake": 3.0, "minimum": 1 / 3},
+    RELAXED: {"chunk": 1.8 / _STANDARD_CHUNK_S, "silence": 2.5, "wake": 2.0, "minimum": 2 / 3},
+    UNHURRIED: {"chunk": 3.0 / _STANDARD_CHUNK_S, "silence": 4.0, "wake": 3.0, "minimum": 1 / 3},
 }
 _KIND = {
-    "command_mode.dictate_utterance_silence_s": "chunk",
+    _CHUNK_KEY: "chunk",
     "silence_threshold": "silence",
     "wake_word_config.quick_silence_timeout": "silence",
     "wake_word_config.audio.wake_command_timeout": "wake",
     "min_speech_duration": "minimum",
 }
 _BOUNDS = {
-    "command_mode.dictate_utterance_silence_s": (0.3, 12.0),
+    _CHUNK_KEY: (0.3, 12.0),
     "silence_threshold": (0.5, 40.0),
     "wake_word_config.quick_silence_timeout": (0.2, 20.0),
     "wake_word_config.audio.wake_command_timeout": (1.0, 90.0),
@@ -91,17 +94,24 @@ def effective_value(config: dict, key: str, fallback: float) -> float:
 
 
 def clear_gap_s(config: dict) -> float:
-    """Manual DICTATE chunks stage internally; pace must not delay controls."""
-    chunk = effective_value(config, "command_mode.dictate_utterance_silence_s", 0.65)
+    """Keep the default prose guard longer than the effective chunk pause."""
+    chunk = effective_value(config, _CHUNK_KEY, _STANDARD_CHUNK_S)
     gap = max(1.0, 1.5 * chunk)
     if profile(config) == CUSTOM:
-        custom = (config.get("accessibility", {}) or {}).get("speech_pace_custom", {}) or {}
-        gap = _get(custom, "fragment_clear_gap_s", gap)
-    return max(0.0, gap)
+        accessibility = config.get("accessibility") or {}
+        custom = accessibility.get("speech_pace_custom") or {}
+        override = _get(custom, "fragment_clear_gap_s", gap)
+        pause = _get(config, "accessibility.speech_pause_s", float("nan"))
+        # A retained legacy override cannot shorten the guard past the new curve.
+        if (isfinite(pause) and pause > STOPS[STANDARD]
+                and not accessibility.get("speech_pause_anchor") and override <= chunk):
+            return gap
+        return max(0.0, override)
+    return gap
 
 
 STOPS = {STANDARD: 2.0, RELAXED: 5.0, UNHURRIED: 8.0}
-_BASE = dict(zip(_KIND, (.65, 2.0, 1.0, 5.0, .3)))
+_BASE = dict(zip(_KIND, (_STANDARD_CHUNK_S, 2.0, 1.0, 5.0, .3)))
 
 
 def _bounded_pause(value: float) -> float:
@@ -118,10 +128,10 @@ def pause_seconds(config: dict) -> float:
 
 
 def derived_values(pause: float) -> dict[str, float]:
-    """Interpolate the existing profile ratios; preserve 743's chunk plateau.
+    """Interpolate timing ratios between the labelled slider stops.
 
     Minimum speech decreases as pauses grow; all other values never decrease.
-    At the labelled stops every legacy schema-default output is exact.
+    Each labelled stop agrees with the corresponding named profile.
     """
     pause = _bounded_pause(pause)
     nodes = ((.5, {"chunk": .25, "silence": .25, "wake": .5, "minimum": 1.5}),
@@ -134,6 +144,24 @@ def derived_values(pause: float) -> dict[str, float]:
             return {key: max(_BOUNDS[key][0], min(_BOUNDS[key][1], base * factors[_KIND[key]]))
                     for key, base in _BASE.items()}
     raise AssertionError("bounded pause outside interpolation")
+
+
+def migrate_saved_chunk_pause(config: dict) -> bool:
+    """Replace the former chunk plateau on saved, unanchored slider settings."""
+    accessibility = config.get("accessibility")
+    command_mode = config.get("command_mode")
+    if not isinstance(accessibility, dict) or "speech_pause_anchor" in accessibility:
+        return False
+    if not isinstance(command_mode, dict) or command_mode.get("dictate_utterance_silence_s") != 0.65:
+        return False
+    pause = _get(config, "accessibility.speech_pause_s", float("nan"))
+    if not isfinite(pause) or pause <= STOPS[STANDARD]:
+        return False
+    chunk = derived_values(pause)[_CHUNK_KEY]
+    if chunk == 0.65:  # A value just above Standard can round to the Standard tick.
+        return False
+    command_mode["dictate_utterance_silence_s"] = chunk
+    return True
 
 
 def _put(config: dict, key: str, value) -> None:

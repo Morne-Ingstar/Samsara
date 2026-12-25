@@ -6,7 +6,7 @@ import pytest
 from samsara import session_modes as sm
 from samsara.speech_pace import (RELAXED, STANDARD, UNHURRIED, clear_gap_s,
                                  effective_value, measured_interword_pauses,
-                                 recommend_profile)
+                                 recommend_profile, with_pause)
 
 
 KEYS = {
@@ -40,7 +40,8 @@ def test_profiles_keep_internal_chunk_gap_and_scale_accessibility_keys():
         relaxed_value = effective_value(relaxed, key, baseline)
         unhurried_value = effective_value(unhurried, key, baseline)
         if key == "command_mode.dictate_utterance_silence_s":
-            assert unhurried_value == relaxed_value == baseline
+            # 1521b: slower profiles also lengthen the internal Dictate chunk.
+            assert (relaxed_value, unhurried_value) == (1.8, 3.0)
         elif key == "min_speech_duration":
             assert unhurried_value <= relaxed_value < baseline
         else:
@@ -53,9 +54,11 @@ def test_profiles_keep_internal_chunk_gap_and_scale_accessibility_keys():
 @pytest.mark.parametrize("pace", (STANDARD, RELAXED, UNHURRIED, "custom"))
 def test_manual_clear_gap_uses_chunk_gap_not_pace(pace):
     config = _config(pace)
-    assert clear_gap_s(config) == 1.0
+    # 1521b: the clear gap still follows the effective chunk, which now scales.
+    chunk_at_schema_default = {RELAXED: 1.8, UNHURRIED: 3.0}.get(pace, 0.65)
+    assert clear_gap_s(config) == max(1.0, 1.5 * chunk_at_schema_default)
     config["command_mode"]["dictate_utterance_silence_s"] = 1.2
-    assert clear_gap_s(config) == pytest.approx(1.8)
+    assert clear_gap_s(config) == pytest.approx(1.8 * chunk_at_schema_default / 0.65)
 
 
 def test_custom_chunk_and_clear_gap_win():
@@ -65,6 +68,14 @@ def test_custom_chunk_and_clear_gap_win():
     }
     assert effective_value(config, "command_mode.dictate_utterance_silence_s", 0.65) == 2.0
     assert clear_gap_s(config) == 4.0
+
+
+def test_slider_keeps_prose_guard_longer_than_chunk_1521():
+    config = _config("custom")
+    config["accessibility"]["speech_pace_custom"] = {"fragment_clear_gap_s": 1.0}
+    paced = with_pause(config, 3.5)
+    assert paced["accessibility"]["speech_pace_custom"]["fragment_clear_gap_s"] == 1.0
+    assert clear_gap_s(paced) == pytest.approx(1.8375)
 
 
 def test_slow_fragment_cannot_execute_a_command_but_clear_gap_can():
