@@ -37,6 +37,7 @@ def test_download_button_opens_ollama_url(qapp, monkeypatch):
     opened = Mock()
     monkeypatch.setattr(QDesktopServices, "openUrl", opened)
     try:
+        window._go_to(window._STEP_OLLAMA)
         window._download_ollama_btn.click()
         assert opened.call_count == 1
         assert opened.call_args.args[0].toString() == ag._OLLAMA_DOWNLOAD
@@ -48,8 +49,11 @@ def test_download_button_opens_ollama_url(qapp, monkeypatch):
 def test_download_auto_recheck_updates_status_and_stops(qapp, monkeypatch):
     window = _window(qapp)
     try:
-        monkeypatch.setattr(window, "_check_ollama", lambda: window._on_ollama_status(True, ["llama3.2"]))
-        window._ollama_recheck_timer.start()
+        # 1531: polling runs its own probe on the Ollama page, separate from Check Ollama.
+        monkeypatch.setattr(ag, "_ping_ollama", lambda **_: (True, ["llama3.2"]))
+        monkeypatch.setattr(ag.thread_registry, "spawn", lambda _name, fn, **_: fn())
+        window._go_to(window._STEP_OLLAMA)
+        window._restart_ollama_timer()
         window._auto_recheck_ollama()
         assert window._ollama_status_lbl.text().startswith("Ollama is running")
         assert not window._ollama_recheck_timer.isActive()
@@ -59,14 +63,17 @@ def test_download_auto_recheck_updates_status_and_stops(qapp, monkeypatch):
 
 def test_download_auto_recheck_stops_at_ten_minute_limit(qapp, monkeypatch):
     window = _window(qapp)
-    checks = []
+    probe = Mock(return_value=(False, []))
     try:
-        monkeypatch.setattr(window, "_check_ollama", lambda: checks.append(True))
-        window._ollama_recheck_timer.start()
+        # 1531: count actual automatic probes while the Ollama page is visible.
+        monkeypatch.setattr(ag, "_ping_ollama", probe)
+        monkeypatch.setattr(ag.thread_registry, "spawn", lambda _name, fn, **_: fn())
+        window._go_to(window._STEP_OLLAMA)
+        window._restart_ollama_timer()
         for _ in range(ag._OLLAMA_RECHECK_LIMIT):
             window._auto_recheck_ollama()
         window._auto_recheck_ollama()
-        assert len(checks) == ag._OLLAMA_RECHECK_LIMIT
+        assert probe.call_count == ag._OLLAMA_RECHECK_LIMIT
         assert not window._ollama_recheck_timer.isActive()
     finally:
         window.close()

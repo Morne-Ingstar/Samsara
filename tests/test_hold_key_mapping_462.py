@@ -31,13 +31,30 @@ def ava_462(qapp, monkeypatch, request, qt_widget_scope):
         theme.set_theme(previous, refresh=False)
 
 
+def _run_ava_speed_test(window, monkeypatch):
+    from samsara.ui import ava_guide_qt as ava
+
+    # 1531b binds the saved config snapshot to a completed speed test.
+    monkeypatch.setattr(ava.hardware_check, 'measure_local', lambda _cfg: 20.0)
+    monkeypatch.setattr(ava.thread_registry, 'spawn', lambda _name, run, **_: run())
+    window._test_btn.click()
+    window._next_btn.click()
+    assert window._current_step == window._STEP_DONE
+
+
 def test_ava_bottom_bar_consent_decline_and_accept(ava_462, monkeypatch, qapp):
     from samsara.ui import ava_consent_qt
     window, app, provider = ava_462
     before = deepcopy(app.config)
     writes = []
-    monkeypatch.setattr(ava_consent_qt, 'apply_accepted_ava',
-                        lambda *a, **kw: writes.append(kw))
+    apply = ava_consent_qt.apply_accepted_ava
+
+    def record_save(*args, **kwargs):
+        if not kwargs.get('persist', True):
+            return apply(*args, **kwargs)
+        writes.append(kwargs)
+
+    monkeypatch.setattr(ava_consent_qt, 'apply_accepted_ava', record_save)
     assert window._next_btn.text() == 'Continue'
     assert window._skip_btn.text() == 'Set up later' and window._skip_btn.isVisible()
     window._next_btn.click()
@@ -51,9 +68,7 @@ def test_ava_bottom_bar_consent_decline_and_accept(ava_462, monkeypatch, qapp):
     assert window._accepted == ('local', window._provider.currentData())
     assert window._current_step == window._STEP_TEST
     assert app.config == before and writes == []
-    window._tested = window._signature()
-    window._job_config = deepcopy(app.config)
-    window._go_to(window._STEP_DONE)
+    _run_ava_speed_test(window, monkeypatch)
     assert window._next_btn.text() == 'Use Ava'
     consent = {'accepted_at': 'fixture'}
     monkeypatch.setattr(window, '_draft', lambda: {'ava': {'consent': consent}})
@@ -93,9 +108,10 @@ def test_ava_route_change_cannot_be_overwritten_by_consent(ava_462, monkeypatch,
     window, app, _ = ava_462
     if when == 'before':
         app.config['ava']['provider_policy'] = policy
-    window._job_config = deepcopy(app.config)
-    window._tested = window._signature()
-    window._go_to(window._STEP_DONE)
+    window._next_btn.click()
+    window._consent_check.click()
+    window._next_btn.click()
+    _run_ava_speed_test(window, monkeypatch)
     writes = []
     monkeypatch.setattr(ava_consent_qt, 'apply_accepted_ava', lambda *a, **kw: writes.append(kw))
     if when == 'during':

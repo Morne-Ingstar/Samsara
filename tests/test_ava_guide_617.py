@@ -148,9 +148,10 @@ def test_permission_fills_same_editable_fields_without_navigation(window, monkey
     window._check_btn.click()
     probe.assert_called_once_with(consent=True)
     assert window._current_step == window._STEP_CHECK
-    assert window._vram.value() == 12 and window._ram.value() == 32
-    window._ram.setValue(24)
-    assert window._facts is None
+    # 1531: detected values are shown in a read-only summary on the same page.
+    assert [label.text() for _, label in window._hardware_fields][1:3] == ['12 GB', '32 GB']
+    assert all(control.isHidden() and label.isVisible() for control, label in window._hardware_fields)
+    assert window._facts == facts(12, 32)
     window._go_next()
     assert window._local_choice.isChecked()
     assert window._local_choice.isVisible() and window._cloud_choice.isVisible()

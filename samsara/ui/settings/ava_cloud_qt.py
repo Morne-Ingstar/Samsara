@@ -9,11 +9,12 @@ samsara/ui/settings/__init__.py for why that import is cycle-safe.
 
 from copy import deepcopy
 
-from PySide6.QtCore import Qt, QUrl, QObject, QEvent, Signal
+from PySide6.QtCore import Qt, QUrl, QObject, QEvent, QTimer, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QHBoxLayout,
     QLabel,
@@ -41,6 +42,7 @@ from datetime import date
 from decimal import Decimal
 
 from samsara.ui.settings_qt import _CONTENT_MAX_WIDTH
+from .ava_page import editing_consent_dialog
 
 
 _PROVIDERS = [
@@ -52,6 +54,22 @@ _PROVIDERS = [
 _PROVIDER_DISPLAY  = [p[0] for p in _PROVIDERS]
 _DISPLAY_TO_CODE   = {p[0]: p[1] for p in _PROVIDERS}
 _CODE_TO_DISPLAY   = {p[1]: p[0] for p in _PROVIDERS}
+
+def _enabled_ava_features(config):
+    return ("ava", "editing") if (config.get("ava_edit") or {}).get("enabled") else ("ava",)
+
+
+def _needs_ava_consent(config):
+    policy = (config.get("ava") or {}).get("provider_policy")
+    return policy in ("local", "cloud") and ava_consent_qt.consent_required(
+        config, cloud_enabled=policy == "cloud", features=_enabled_ava_features(config))
+
+
+def _editing_consent_dialog(parent, config, *, read_only=False):
+    provider = None
+    if config["ava"]["provider_policy"] == "cloud":
+        provider = _CODE_TO_DISPLAY[config["cloud_llm"]["provider"]].split(" (", 1)[0]
+    return editing_consent_dialog(parent, provider, read_only=read_only)
 
 _DEFAULT_MODELS = {
     provider: cfg["model"] for provider, cfg in cloud_llm.BUILTIN_PROVIDERS.items()
@@ -341,6 +359,9 @@ class AvaCloudPage:
             if staged is not None:
                 ava_cfg["consent"] = staged
             effective["ava"] = ava_cfg
+            edit_switch = self._widgets.get("ava_edit_enabled")
+            if edit_switch is not None:
+                effective["ava_edit"] = {"enabled": edit_switch.isChecked()}
             opened = deepcopy(self._config_at_open)
             opened['cloud_llm'] = deepcopy(self._ava_cloud_field_baseline)
             merged, _kept = merge_outside_changes(opened, self.app.config, {
@@ -691,6 +712,14 @@ class AvaCloudPage:
             "enabled", config_defaults.DEFAULTS["ava_edit.enabled"])))
         self._widgets["ava_edit_enabled"] = edit_enabled
         layout.addWidget(edit_enabled)
+        self._widgets["ava_edit_consent_status"] = QLabel(container)
+        self._widgets["ava_edit_consent_status"].setWordWrap(True)
+        approve = QPushButton("Review and accept", container)
+        theme.make_secondary(approve)
+        approve.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        approve.setProperty("settingsToolAction", True)
+        approve.clicked.connect(self._read_ava_consent)
+        self._widgets["ava_edit_approve"] = approve
 
         edit_note = QLabel(
             "Say 'Ava, make that more formal'. Ava shows the change; say 'apply' to type it. "
@@ -902,6 +931,18 @@ class AvaCloudPage:
                 for key in ava_consent_qt._PREFERENCE_KEYS:
                     if key in preferred:
                         updates[key] = preferred[key]
+            effective = {**self.app.config, **_acc, **updates}
+            route = (effective.get("ava") or {}).get("provider_policy")
+            cloud = effective.get("cloud_llm") or {}
+            provider_ready = (
+                route == "local" and (effective.get("ollama") or {}).get("enabled") is True
+                or route == "cloud" and cloud.get("enabled") is True and bool(cloud.get("api_key"))
+            )
+            if provider_ready and "editing" in _enabled_ava_features(effective) and _needs_ava_consent(effective):
+                record = self._request_ava_consent(effective)
+                if record is not None:
+                    updates["ava"] = {**effective["ava"], "consent": record}
+                    QTimer.singleShot(0, self, self._refresh_ava_route_status)
             # OWNER COPY: acknowledge sending the optional memory block on
             # cloud requests, including when cloud was enabled before memory.
             mem_choice = updates.get("ava_memory", {}).get("mode")
@@ -1056,6 +1097,7 @@ class AvaCloudPage:
         if 'ava_route_status' not in self._widgets:
             return
         effective = self._ava_staged_config()
+        self._refresh_editing_consent(effective)
         policy = effective['ava']['provider_policy']
         pending = policy != 'off' and ava_consent_qt.consent_required(
             effective, cloud_enabled=policy == 'cloud')
@@ -1083,15 +1125,46 @@ class AvaCloudPage:
             text = state.reason
         self._set_ava_route_status(text, visible, pending=pending)
 
+    def _refresh_editing_consent(self, effective):
+        missing = _needs_ava_consent(effective)
+        label = self._widgets["ava_edit_consent_status"]
+        label.setText("Voice editing needs your OK." if "editing" in _enabled_ava_features(effective)
+                      else "Ava needs your OK.")  # PLACEHOLDER COPY (1531)
+        label.setVisible(missing)
+        self._widgets["ava_edit_approve"].setVisible(missing)
+
+    def _request_ava_consent(self, effective):
+        cloud = effective["ava"]["provider_policy"] == "cloud"
+        features = _enabled_ava_features(effective)
+        if features == ("ava",):
+            return ava_consent_qt.request_consent(self, effective, cloud_enabled=cloud)
+        try:
+            provider = ai_preferences.provider_for(effective, "cloud" if cloud else "local")
+        except (TypeError, ValueError):
+            return None
+        if _editing_consent_dialog(self, effective).exec() != QDialog.DialogCode.Accepted:
+            return None
+        return ava_consent_qt.accepted_consent(
+            self.app.config, cloud_enabled=cloud, features=features, provider=provider)
+
     def _read_ava_consent(self):
         effective = self._ava_staged_config()
         policy = effective['ava']['provider_policy']
-        if policy == 'off' or not ava_consent_qt.consent_required(effective, cloud_enabled=policy == 'cloud'):
-            ava_consent_qt.show_consent_copy(self)
+        editing = policy != 'off' and "editing" in _enabled_ava_features(effective)
+        if not _needs_ava_consent(effective):
+            if editing:
+                _editing_consent_dialog(self, effective, read_only=True).exec()
+            else:
+                ava_consent_qt.show_consent_copy(self)
             return
-        record = ava_consent_qt.request_consent(self, effective, cloud_enabled=policy == 'cloud')
+        record = self._request_ava_consent(effective)
         if record is not None:
-            if self._persist_ava_route(policy, record):
+            if editing and ai_preferences.ava_master_enabled(self.app.config):
+                live = self.app.config
+                if (live["ava"]["provider_policy"] == policy and
+                        ai_preferences.provider_for(live, policy).record() == record["provider"]):
+                    self.app.update_config({"ava": {**live["ava"], "consent": record}}, save=True)
+            elif self._persist_ava_route(policy, record):
                 self._ava_route_confirmation_pending = False
         self._refresh_ava_route_status()
 
@@ -1216,8 +1289,8 @@ class AvaCloudPage:
             return
         if policy in ('local', 'cloud'):
             effective = self._ava_staged_config()
-            if ava_consent_qt.consent_required(effective, cloud_enabled=policy == 'cloud'):
-                consent = ava_consent_qt.request_consent(self, effective, cloud_enabled=policy == 'cloud')
+            if _needs_ava_consent(effective):
+                consent = self._request_ava_consent(effective)
                 if consent is None:
                     self._restore_ava_route(previous)
                     # OWNER COPY
@@ -1298,8 +1371,8 @@ class AvaCloudPage:
                     widget.blockSignals(blocked)
         if route is not None and route.currentData() == 'cloud' and display_name != previous:
             effective = self._ava_staged_config()
-            if ava_consent_qt.consent_required(effective, cloud_enabled=True):
-                consent = ava_consent_qt.request_consent(self, effective, cloud_enabled=True)
+            if _needs_ava_consent(effective):
+                consent = self._request_ava_consent(effective)
                 if consent is None:
                     restore_provider()
                     self._set_ava_route_status(

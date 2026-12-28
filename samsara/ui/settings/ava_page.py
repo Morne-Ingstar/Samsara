@@ -128,6 +128,28 @@ ADVANCED = [
     ],
 ]
 
+def editing_consent_dialog(owner, provider, *, read_only=False):
+    from PySide6.QtWidgets import QPushButton
+
+    from samsara import ai_preferences
+    from samsara.ui import ava_consent_qt
+
+    dialog = ava_consent_qt.AvaConsentDialog(owner, read_only=read_only)
+    if provider is None:
+        sentence = "Voice editing keeps the text being edited on this PC."
+    else:
+        sentence = f"Voice editing also sends the text being edited to {provider}."
+    text = f"{ava_consent_qt.CONSENT_TEXT}\n\n{sentence}"
+    dialog._initial_focus.setText(text)
+    dialog.setAccessibleDescription(text)
+    if not read_only and ai_preferences.ava_master_enabled(owner.app.config):
+        button = next(button for button in dialog.findChildren(QPushButton)
+                      if button.text() == "I understand, turn Ava on")
+        button.setText("I understand, allow voice editing")
+        button.setAccessibleName(button.text())
+    return dialog
+
+
 def _conversation_log_control(owner):
     from PySide6.QtWidgets import QCheckBox
     from samsara.config_defaults import DEFAULTS
@@ -211,6 +233,7 @@ def _prepare_held_key_picker(owner):
 
 def build(owner):
     from functools import wraps
+    from PySide6.QtCore import Qt
     log_switch = _conversation_log_control(owner)
     owner._widgets["ava_conversation_log_enabled"] = log_switch
     save_ava = owner._source_saves["ava"][0]
@@ -224,6 +247,10 @@ def build(owner):
     owner._source_saves["ava"][0] = save_log
     _prepare_held_key_picker(owner)
     page = owner.make_page(TITLE, SUBTITLE, BASE, ADVANCED)
+    editing_row = owner._rows_by_widget["ava_edit_enabled"]
+    editing_row.grid.addWidget(owner._widgets["ava_edit_consent_status"], 2, 0, 1, 2)
+    editing_row.grid.addWidget(owner._widgets["ava_edit_approve"], 2, 2, Qt.AlignmentFlag.AlignLeft)
+    owner._widgets["ava_edit_enabled"].toggled.connect(lambda _: owner._refresh_ava_route_status())
     owner._widgets["ava_mode_key_off_note"].setVisible(not owner._widgets["ava_enabled"].isChecked())
     refresh_guide_line = _add_setup_guide(owner, page)
     owner._widgets["ava_route_status"].setMinimumWidth(260)

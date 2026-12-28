@@ -5,16 +5,20 @@ from types import SimpleNamespace
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QLineEdit, QDoubleSpinBox, QSpinBox
+from PySide6.QtWidgets import QLabel
 
 from samsara import ai_preferences, hardware_check as hw
-from samsara.ui import ava_guide_qt as guide, settings_qt
+from samsara.ui import ava_consent_qt, ava_guide_qt as guide, settings_qt
 from samsara.ui.settings import ava_page
 from tests.test_settings import _StubApp
 
 
 @pytest.fixture
 def windows(qapp, monkeypatch, qt_widget_scope):
+    def unexpected_consent(_dialog):
+        pytest.fail('1531b: Apply opened consent while editing was off or had no credential')
+
+    monkeypatch.setattr(ava_consent_qt.AvaConsentDialog, 'exec', unexpected_consent)
     monkeypatch.setattr('samsara.runtime.thread_registry.spawn', lambda *a, **kw: None)
     monkeypatch.setattr('samsara.autostart.sync_run_entry', lambda *a, **kw: None)
     monkeypatch.setattr(settings_qt.window_activation, 'confirm_foreground', lambda *a, **kw: None)
@@ -150,12 +154,15 @@ def test_detected_controls_are_frameless_facts_and_recommendation_uses_them(pc, 
     facts = hw.Hardware((hw.GPU('NVIDIA Test', 12*hw.GIB),), 32*hw.GIB, 'Test CPU', 6, True)
     monkeypatch.setattr(hw, 'check_hardware', lambda **kw: facts)
     pc._check_btn.click()
-    assert [type(w) for w in controls(pc)] == [QLineEdit, QDoubleSpinBox, QDoubleSpinBox, QLineEdit, QSpinBox]
-    assert all(w.isReadOnly() and not w.hasFrame() for w in controls(pc))
-    assert pc._gpu.placeholderText() == pc._cpu.placeholderText() == ''
-    pc._ram.setFocus()
-    QTest.keyClicks(pc._ram, '8')
-    assert pc._ram.value() == 32
+    # 1531b: detected facts use plain labels. Keep checking read-only values and recommendation.
+    assert all(w.isHidden() for w in controls(pc))
+    labels = [label for _, label in pc._hardware_fields]
+    assert all(isinstance(label, QLabel) and label.isVisible() for label in labels)
+    assert [label.text() for label in labels] == ['NVIDIA Test', '12 GB', '32 GB', 'Test CPU', '6']
+    assert [label.accessibleName() for label in labels] == [
+        'Graphics card', 'Graphics memory', 'System memory', 'Processor', 'Processor cores']
+    QTest.keyClicks(labels[2], '8')
+    assert labels[2].text() == '32 GB'
     pc._recommend()
     assert pc._local_choice.isChecked()
     assert pc._model_combo.currentText() == 'qwen2.5:7b'

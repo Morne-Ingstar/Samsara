@@ -18,7 +18,7 @@ import urllib.request
 from urllib.parse import urlsplit
 from decimal import Decimal
 
-from PySide6.QtCore import QEvent, QUrl, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QSignalBlocker, QUrl, Qt, QTimer, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QFrame, QHBoxLayout,
@@ -497,21 +497,21 @@ class _WizardWindow(QDialog):
     def __init__(self, app):
         super().__init__()
         self._app = app
-        self._opened_config = deepcopy(app.config)
         self._route = 'local'
         self._generation = 0
         self._closed = False
-        self._busy = False
+        self._work_button = None
         self._facts = None
-        self._filling = False
         self._accepted = None
         self._tested = None
+        self._tested_config = None
         self._ollama_running = False
         self._installed_models = []
         self._selected_model_name = (app.config.get('ollama') or {}).get('model') or 'qwen2.5:3b'
         self._pulling = False
         self._pull_proc = None
         self._ollama_recheck_attempts = 0
+        self._ollama_probe = None
         self._ollama_recheck_timer = QTimer(self)
         self._ollama_recheck_timer.setInterval(_OLLAMA_RECHECK_INTERVAL_MS)
         self._ollama_recheck_timer.timeout.connect(self._auto_recheck_ollama)
@@ -673,6 +673,7 @@ class _WizardWindow(QDialog):
         self._cores.setRange(0, 512)
         self._cores.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
         self._cores.setSpecialValueText('Not sure')
+        self._hardware_fields = []
         for i, (label, control) in enumerate([('Graphics card', self._gpu), ('Graphics memory', self._vram),
                                              ('System memory', self._ram), ('Processor', self._cpu), ('Processor cores', self._cores)]):
             group = QVBoxLayout()
@@ -680,8 +681,13 @@ class _WizardWindow(QDialog):
             caption.setBuddy(control)
             control.setAccessibleName(label)
             control.setMinimumHeight(44)
+            value = _text('')
+            value.setAccessibleName(label)
+            value.hide()
             group.addWidget(caption)
             group.addWidget(control)
+            group.addWidget(value)
+            self._hardware_fields.append((control, value))
             fields.addLayout(group, i//3, i%3)
             signal = control.textEdited if isinstance(control, QLineEdit) else control.valueChanged
             signal.connect(self._manual_changed)
@@ -796,7 +802,7 @@ class _WizardWindow(QDialog):
         self._picker = None
 
     def _fill_model_choices(self):
-        self._cloud_models.blockSignals(True)
+        blocker = QSignalBlocker(self._cloud_models)
         self._cloud_models.clear()
         default = ai_models.SNAPSHOT[self._provider.currentData()]['default']
         models = sorted((model for model in self._cloud_catalogue.models
@@ -832,7 +838,7 @@ class _WizardWindow(QDialog):
                         pass
                 line_edit.textEdited.connect(self._filter_model_completions)
                 self._model_filter_line_edit = line_edit
-        self._cloud_models.blockSignals(False)
+        blocker.unblock()
         self._sync_model_choice()
 
     def _filter_model_completions(self, text):
@@ -844,9 +850,8 @@ class _WizardWindow(QDialog):
         model_id = self._cloud_model.text().strip()
         index = self._cloud_models.findData(model_id)
         custom = self._custom_mode or index < 0
-        self._cloud_models.blockSignals(True)
-        self._cloud_models.setCurrentIndex(self._cloud_models.count() - 1 if custom else index)
-        self._cloud_models.blockSignals(False)
+        with QSignalBlocker(self._cloud_models):
+            self._cloud_models.setCurrentIndex(self._cloud_models.count() - 1 if custom else index)
         self._cloud_model.setVisible(custom)
         self._model_id.setVisible(not custom)
         self._model_id.setText(model_id)
@@ -854,7 +859,10 @@ class _WizardWindow(QDialog):
     def _choose_cloud_model(self, *_args):
         model_id = self._cloud_models.currentData()
         self._custom_mode = model_id is None
-        self._cloud_model.setText(model_id or '')
+        if self._cloud_model.text() != (model_id or ''):
+            with QSignalBlocker(self._cloud_model):
+                self._cloud_model.setText(model_id or '')
+            self._cloud_changed()
         self._sync_model_choice()
         if self._custom_mode:
             self._cloud_model.setFocus()
@@ -870,7 +878,7 @@ class _WizardWindow(QDialog):
 
     def _picker_refresh(self):
         self._picker.hide()
-        self._check_key()
+        self._check_key(button=self._catalogue.refresh)
 
     def _build_test(self):
         col = self._page('Test your connection', '')
@@ -899,50 +907,39 @@ class _WizardWindow(QDialog):
         col.addWidget(self._save_status)
 
     def _manual_changed(self, *_args):
-        if not self._filling:
-            self._facts = None
-            self._hardware_status.setText('')
-            self._hardware_status.hide()
+        self._facts = None
+        self._hardware_status.clear()
+        self._hardware_status.hide()
 
     def _check_pc(self):
-        if self._busy:
+        if self._work_button is not None:
             return
         # Pressing this explicitly labelled button is consent for this check only.
         self._hardware_status.show()
         self._hardware_status.setText('Checking this PC…')
-        self._work('hardware', lambda: hardware_check.check_hardware(consent=True))
+        self._work('hardware', self._check_btn, lambda: hardware_check.check_hardware(consent=True))
 
     def _fill_hardware(self, facts):
         detected = facts is not None and bool(
             facts.gpus or facts.ram_bytes or facts.processor or facts.cores)
         self._facts = facts if detected else None
-        for control in (self._gpu, self._vram, self._ram, self._cpu, self._cores):
-            control.setReadOnly(detected)
-            control.setFrame(not detected)
-            control.setStyleSheet(
-                'background: transparent; border: none;' if detected else '')
-            if isinstance(control, QLineEdit):
-                control.setPlaceholderText('' if detected else (
-                    'For example, NVIDIA RTX 3060' if control is self._gpu else 'Optional'))
+        for control, value in self._hardware_fields:
+            control.setVisible(not detected)
+            value.setVisible(detected)
         if not detected:
             self._hardware_status.setText(COPY['check_failed'])
             self._hardware_status.show()
             return
-        self._filling = True
         gpu = max(facts.gpus, key=lambda g: ('nvidia' in g.name.lower(), g.dedicated_bytes), default=None)
-        self._gpu.setText(gpu.name if gpu else '')
-        self._vram.setValue(gpu.dedicated_bytes / hardware_check.GIB if gpu else 0)
-        self._ram.setValue(facts.ram_bytes / hardware_check.GIB)
-        self._cpu.setText(facts.processor)
-        self._cores.setValue(facts.cores)
-        self._filling = False
-        graphics = (f'{gpu.name} (shared memory)' if gpu and gpu.dedicated_bytes == 0 else
-                    f'{gpu.name}, {gpu.dedicated_bytes / hardware_check.GIB:g} GB graphics memory' if gpu else
-                    'Graphics card not found')
-        processor = facts.processor or 'Processor not identified'
-        self._hardware_status.setText(
-            f'{graphics}\n{facts.ram_bytes / hardware_check.GIB:g} GB system memory; {processor} ({facts.cores} cores).')
-        self._hardware_status.show()
+        graphics_memory = (f'{gpu.dedicated_bytes / hardware_check.GIB:g} GB' if gpu and gpu.dedicated_bytes
+                           else 'Shared memory' if gpu else 'Not found')
+        values = (gpu.name if gpu else 'Graphics card not found', graphics_memory,
+                  f'{facts.ram_bytes / hardware_check.GIB:g} GB' if facts.ram_bytes else 'Not found',
+                  facts.processor or 'Processor not identified', str(facts.cores) if facts.cores else 'Not found')
+        for (_, label), value in zip(self._hardware_fields, values):
+            label.setText(value)
+            label.setAccessibleDescription(value)
+        self._hardware_status.hide()
         self._check_btn.setText('Run again')
         self._check_btn.setAccessibleName('Run again')
 
@@ -956,12 +953,22 @@ class _WizardWindow(QDialog):
             return
         verdict = hardware_check.recommend(facts)
         self._hardware_verdict.setText(verdict.reason + (' ' + COPY['manual_cpu'] if self._facts is None else ''))
-        (self._local_choice if verdict.route == 'local' else self._cloud_choice).setChecked(True)
-        self._model_combo.setCurrentText(verdict.model)
+        with QSignalBlocker(self._local_choice), QSignalBlocker(self._cloud_choice), QSignalBlocker(self._model_combo):
+            (self._local_choice if verdict.route == 'local' else self._cloud_choice).setChecked(True)
+            self._model_combo.setCurrentText(verdict.model)
+        self._model_changed(self._model_combo.currentText())
 
     def _go_to(self, step):
+        if step != self._current_step:
+            self._cancel_work(leaving=True)
+            self._ollama_recheck_timer.stop()
+            if self._picker:
+                self._picker.hide()
         self._current_step = step
         self._stack.setCurrentIndex(step)
+        if step == self._STEP_OLLAMA and not self._pulling:
+            self._pull_btn.setText('Download model')
+            self._refresh_model_status()
         self._stack.currentWidget().verticalScrollBar().setValue(0)
         position = [0, 1, 2, 3, 3, 3, 4, 4][step]
         for i, label in enumerate(self._steps):
@@ -984,7 +991,6 @@ class _WizardWindow(QDialog):
             return
         step = self._current_step
         self._back_btn.setVisible(step != self._STEP_INTRO)
-        self._back_btn.setEnabled(not self._busy)
         labels = ['Get started', 'Continue', 'Continue', 'Continue', 'Continue', 'Continue', 'Continue', 'Use Ava']
         self._next_btn.setText(labels[step])
         ready = True
@@ -998,10 +1004,8 @@ class _WizardWindow(QDialog):
             ready = bool(self._api_key.text().strip() and self._cloud_model.text().strip())
         elif step in (self._STEP_TEST, self._STEP_DONE):
             ready = self._tested is not None and self._tested == self._signature()
-        self._next_btn.setEnabled(ready and not self._busy)
-        self._check_btn.setEnabled(not self._busy)
-        self._key_btn.setEnabled(bool(self._api_key.text().strip()) and not self._busy)
-        self._test_btn.setEnabled(not self._busy)
+        self._next_btn.setEnabled(ready)
+        self._key_btn.setEnabled(bool(self._api_key.text().strip()) and self._work_button is not self._key_btn)
 
     def _go_next(self):
         if not self._next_btn.isEnabled():
@@ -1012,7 +1016,8 @@ class _WizardWindow(QDialog):
         if step == self._STEP_CHOOSE:
             self._route = 'cloud' if self._cloud_choice.isChecked() else 'local'
             self._accepted = None
-            self._consent_check.setChecked(False)
+            with QSignalBlocker(self._consent_check):
+                self._consent_check.setChecked(False)
             self._tested = None
         if step == self._STEP_CHOOSE:
             self._go_to(self._STEP_CLOUD if self._route == 'cloud' else self._STEP_OLLAMA)
@@ -1046,44 +1051,55 @@ class _WizardWindow(QDialog):
         self._tested = None
         self._refresh_model_status()
 
-    def _refresh_model_status(self):
+    def _refresh_model_status(self, *, automatic=False):
         installed = self._ollama_running and self._selected_model_name in self._installed_models
         self._model_status_lbl.setText('Model installed. Ready for a speed test.' if installed else COPY['model_missing'])
-        self._pull_btn.setVisible(not installed)
-        self._pull_btn.setEnabled(self._ollama_running and not self._pulling)
+        if not automatic or not self._pull_btn.hasFocus():
+            self._pull_btn.setVisible(not installed)
+        if not automatic or self._ollama_running and not self._pulling:
+            self._pull_btn.setEnabled(self._ollama_running and not self._pulling)
         self._nav()
 
     def _check_ollama(self):
-        if self._busy:
+        if self._work_button is not None or self._current_step != self._STEP_OLLAMA:
             return
+        self._restart_ollama_timer()
+        self._work_button = self._ollama_check_btn
+        self._work_button.setEnabled(False)
         self._ollama_status_lbl.setText('Checking Ollama…')
-        self._work('ollama', lambda: _ping_ollama(host=(self._app.config.get('ollama') or {}).get('host') or _OLLAMA_URL))
+        self._start_ollama_probe()
 
-    def _on_ollama_status(self, running, models):
+    def _on_ollama_status(self, running, models, *, automatic=False):
+        self._ollama_status_lbl.setText('Ollama is running. Choose a model below.' if running else COPY['ollama_missing'])
+        if automatic and not running:
+            return
         self._ollama_running = running
         self._installed_models = models if running else []
-        self._ollama_status_lbl.setText('Ollama is running. Choose a model below.' if running else COPY['ollama_missing'])
-        self._download_ollama_btn.setVisible(not running)
+        if not automatic or not self._download_ollama_btn.hasFocus():
+            self._download_ollama_btn.setVisible(not running)
         if running:
             self._ollama_recheck_timer.stop()
-            for model in models:
-                if self._model_combo.findText(model) < 0:
-                    self._model_combo.addItem(model)
-        self._refresh_model_status()
+            with QSignalBlocker(self._model_combo):
+                for model in models:
+                    if self._model_combo.findText(model) < 0:
+                        self._model_combo.addItem(model)
+        self._refresh_model_status(automatic=automatic)
 
     def _on_pull_line(self, line):
-        if not self._closed:
+        if self._pull_generation == self._generation and not self._closed:
             self._pull_progress.setText(line)
 
     def _on_pull_done(self, success):
-        if self._closed:
-            return
         self._pulling = False
+        if self._current_step != self._STEP_OLLAMA or self._closed:
+            return
         self._pull_btn.setText('Download model')
+        self._refresh_model_status()
+        if self._pull_generation != self._generation:
+            return
         self._pull_progress.setText('Download complete. Checking the model…' if success else COPY['download_failed'])
         if success:
-            self._check_ollama()
-        self._refresh_model_status()
+            self._start_ollama_probe()
 
     def _toggle_key(self):
         visible = self._api_key.echoMode() == QLineEdit.EchoMode.Password
@@ -1091,13 +1107,16 @@ class _WizardWindow(QDialog):
         self._show_key.setText('Hide' if visible else 'Show')
 
     def _provider_changed(self, *_args):
-        self._api_key.clear()
+        with QSignalBlocker(self._api_key), QSignalBlocker(self._cloud_model):
+            self._api_key.clear()
+            self._cloud_model.setText(ai_models.SNAPSHOT[self._provider.currentData()]['default'])
         self._custom_mode = False
         self._cloud_catalogue = _load_models(self._provider.currentData())
         self._openrouter_note.setVisible(self._provider.currentData() == 'openrouter')
-        self._cloud_model.setText(ai_models.SNAPSHOT[self._provider.currentData()]['default'])
         self._fill_model_choices()
         if self._picker:
+            if self._work_button is self._catalogue.refresh:
+                self._cancel_work()
             self._picker.hide()
             self._picker.deleteLater()
             self._picker = None
@@ -1117,7 +1136,8 @@ class _WizardWindow(QDialog):
             self._picker.setWindowTitle('Choose a ' + self._provider.currentText() + ' model')
             layout = QVBoxLayout(self._picker)
             self._catalogue = _make_provider_picker(self._cloud_model, provider,
-                lambda: self._provider.currentData() == provider and not self._closed,
+                lambda: self._provider.currentData() == provider and not self._closed
+                and self._current_step == self._STEP_CLOUD,
                 self._cloud_catalogue, self._picker_refresh, self._custom_model, self._picker_model_chosen)
             self._catalogue.loaded.connect(self._receive_model_catalogue)
             self._catalogue.choose.clicked.connect(self._picker.hide)
@@ -1132,6 +1152,8 @@ class _WizardWindow(QDialog):
         self._catalogue.load()
 
     def _receive_model_catalogue(self, result):
+        if self._closed or self._current_step != self._STEP_CLOUD or not self._picker:
+            return
         self._cloud_catalogue = result
         self._fill_model_choices()
 
@@ -1147,14 +1169,15 @@ class _WizardWindow(QDialog):
 
     def _ensure_consent(self):
         if self._accepted != (self._route, self._provider.currentData()):
-            self._consent_check.setChecked(False)
+            with QSignalBlocker(self._consent_check):
+                self._consent_check.setChecked(False)
             self._go_to(self._STEP_CONSENT)
             return False
         return True
 
-    def _check_key(self):
+    def _check_key(self, *, button=None):
         self._consent_return = self._STEP_CLOUD
-        if self._busy or not self._api_key.text().strip() or not self._ensure_consent():
+        if self._work_button is not None or not self._api_key.text().strip() or not self._ensure_consent():
             return
         cfg = self._draft()
         self._cloud_status.setText('Checking key…')
@@ -1172,52 +1195,70 @@ class _WizardWindow(QDialog):
             if failure is not None:
                 return failure
             return _load_models(cfg['cloud_llm']['provider'], refresh=True, api_key=cfg['cloud_llm']['api_key'])
-        self._work('key', run)
+        self._work('key', button or self._key_btn, run)
 
     def _test_route(self):
         self._consent_return = self._STEP_TEST
-        if self._busy or not self._ensure_consent():
+        if self._work_button is not None or not self._ensure_consent():
             return
         self._tested = None
+        route = self._route
         cfg = self._draft()
-        self._trial_config = cfg
         self._test_status.setText('Waiting for the selected model…')
         def run():
-            if self._route == 'local':
+            if route == 'local':
                 return hardware_check.measure_local(cfg)
             cfg['cloud_llm'].update(timeout_seconds=10, max_tokens=2048)
             reply = cloud_llm.send('Reply only with the word ready.', 'Setup test.', SimpleNamespace(config=cfg), timeout=10)
             if isinstance(reply, cloud_llm.CloudError):
                 return reply.failure.kind
             return True if isinstance(reply, str) and reply.strip() and not reply.startswith('Error:') else 'provider_error'
-        self._work('test', run)
+        self._work('test', self._test_btn, run)
 
-    def _work(self, kind, action):
+    def _cancel_work(self, *, leaving=False):
         self._generation += 1
-        token = self._generation
+        if self._work_button is not None:
+            if leaving:
+                status = {self._check_btn: self._hardware_status, self._key_btn: self._cloud_status,
+                          self._test_btn: self._test_status, self._ollama_check_btn: self._ollama_status_lbl}
+                status.get(self._work_button, self._cloud_status).clear()
+                if self._work_button is self._check_btn:
+                    self._hardware_status.hide()
+            self._work_button.setEnabled(True)
+            self._work_button = None
+
+    def _work(self, kind, button, action):
+        self._cancel_work()
         self._job_signature = self._signature()
         self._job_config = deepcopy(self._app.config)
-        self._busy = True
-        self._pages[self._current_step].setEnabled(False)
+        self._work_button = button
+        button.setEnabled(False)
         self._nav()
+        self._launch(self._generation, kind, action)
+
+    def _launch(self, token, kind, action):
         def run():
             try:
                 result = action()
             except Exception:
                 logger.exception('[AVA-GUIDE] %s job failed', kind)
                 result = 'exception'
-            self._result.emit(token, kind, result)
+            try:
+                self._result.emit(token, kind, result)
+            except RuntimeError:
+                pass  # Qt may have deleted the guide while the probe was running.
         thread_registry.spawn('ava-guide-' + kind, run, daemon=True)
 
     def _receive(self, token, kind, value):
+        if kind in ('ollama', 'ollama-manual'):
+            self._receive_ollama(token, value, automatic=kind == 'ollama')
+            return
         if token != self._generation or self._closed:
             return
-        self._busy = False
-        for page in self._pages:
-            page.setEnabled(True)
+        self._cancel_work()
         if self._job_signature != self._signature() or self._job_config != self._app.config:
-            self._test_status.setText(COPY['changed'])
-            self._tested = None
+            {'test': self._test_status, 'key': self._cloud_status,
+             'hardware': self._hardware_status}[kind].setText(COPY['changed'])
             self._nav()
             return
         errors = {'bad_key': 'bad_key', 'out_of_credit': 'no_credit', 'unreachable': 'network',
@@ -1225,13 +1266,7 @@ class _WizardWindow(QDialog):
                   'rate_limited': 'rate_limited', 'blocked': 'blocked', 'error': 'provider_error',
                   'answer_cut_off': 'answer_cut_off', 'empty_reply': 'empty_reply'}
         if kind == 'hardware':
-            if isinstance(value, hardware_check.Hardware):
-                self._fill_hardware(value)
-            else:
-                self._fill_hardware(None)
-                self._hardware_status.setText(COPY['check_failed'])
-        elif kind == 'ollama':
-            self._on_ollama_status(*(value if isinstance(value, tuple) else (False, [])))
+            self._fill_hardware(value if isinstance(value, hardware_check.Hardware) else None)
         elif kind == 'key':
             if isinstance(value, openrouter_catalog.Catalogue):
                 self._cloud_catalogue = value
@@ -1243,6 +1278,7 @@ class _WizardWindow(QDialog):
         elif kind == 'test':
             if value is True or type(value) in (float, int):
                 self._tested = self._signature()
+                self._tested_config = self._job_config
                 message = COPY['cloud_success'] if value is True else COPY['local_success' if value >= 10 else 'local_slow'] + f' ({value:.1f} tokens/second.)'
             else:
                 message = COPY['local_timeout'] if self._route == 'local' else COPY[errors.get(value, 'provider_error')]
@@ -1251,7 +1287,7 @@ class _WizardWindow(QDialog):
         self._nav()
 
     def _finish(self):
-        if self._tested != self._signature() or self._app.config != self._job_config:
+        if self._tested != self._signature() or self._app.config != self._tested_config:
             self._tested = None
             self._save_status.setText(COPY['changed'])
             self._nav()
@@ -1283,16 +1319,14 @@ class _WizardWindow(QDialog):
 
     def closeEvent(self, event):
         self._closed = True
-        self._generation += 1
-        self._busy = False
+        self._cancel_work(leaving=True)
         self._tested = None
         self._accepted = None
-        self._consent_check.setChecked(False)
+        with QSignalBlocker(self._consent_check):
+            self._consent_check.setChecked(False)
         self._api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self._show_key.setText('Show')
         self._ollama_recheck_timer.stop()
-        for page in self._pages:
-            page.setEnabled(True)
         if self._picker:
             self._picker.hide()
         self.hide()
@@ -1301,23 +1335,53 @@ class _WizardWindow(QDialog):
 
     def _open_ollama_download(self):
         QDesktopServices.openUrl(QUrl(_OLLAMA_DOWNLOAD))
+        self._restart_ollama_timer()
+
+    def _restart_ollama_timer(self):
         self._ollama_recheck_attempts = 0
         self._ollama_recheck_timer.start()
 
     def _auto_recheck_ollama(self):
-        if self._ollama_recheck_attempts >= _OLLAMA_RECHECK_LIMIT:
+        if (not self._ollama_recheck_timer.isActive() or self._closed
+                or not self.isVisible() or self._current_step != self._STEP_OLLAMA):
             self._ollama_recheck_timer.stop()
             return
+        if self._ollama_probe is not None:
+            return
         self._ollama_recheck_attempts += 1
-        self._check_ollama()
+        self._start_ollama_probe()
         if self._ollama_recheck_attempts >= _OLLAMA_RECHECK_LIMIT:
             self._ollama_recheck_timer.stop()
+
+    def _start_ollama_probe(self):
+        if self._ollama_probe is None:
+            self._ollama_probe = self._generation
+            host = (self._app.config.get('ollama') or {}).get('host') or _OLLAMA_URL
+            kind = 'ollama-manual' if self._work_button is self._ollama_check_btn else 'ollama'
+            self._launch(self._ollama_probe, kind, lambda: _ping_ollama(host=host))
+
+    def _receive_ollama(self, token, value, *, automatic):
+        self._ollama_probe = None
+        if self._closed or self._current_step != self._STEP_OLLAMA:
+            return
+        manual = self._work_button is self._ollama_check_btn
+        if token != self._generation or (automatic and manual):
+            if manual:
+                self._start_ollama_probe()
+            return
+        if automatic and not self.isVisible():
+            return
+        if manual:
+            self._work_button.setEnabled(True)
+            self._work_button = None
+        self._on_ollama_status(*(value if isinstance(value, tuple) else (False, [])), automatic=automatic)
 
     def _pull_model(self):
         if self._pulling:
             return
         model = self._selected_model_name
         self._pulling = True
+        self._pull_generation = self._generation
         self._pull_btn.setEnabled(False)
         self._pull_btn.setText("Pulling...")
         self._pull_progress.setVisible(True)
@@ -1359,7 +1423,6 @@ class _WizardWindow(QDialog):
                 )
             finally:
                 self._pull_proc = None
-                self._pulling = False
             self._pull_done_sig.emit(success)
 
         thread_registry.spawn("ava-pull", _run, daemon=True)

@@ -52,12 +52,14 @@ def test_check_is_one_group_and_does_not_read_until_pressed(window, qapp):
     qapp.processEvents()
     probe.assert_called_once_with(consent=True)
     assert w._current_step == w._STEP_CHECK
-    assert w._gpu.text() == 'NVIDIA Test'
-    assert w._vram.value() == 12 and w._ram.value() == 32
-    assert w._cpu.text() == 'Test CPU' and w._cores.value() == 6
-    assert w._hardware_status.isVisible()
-    for fact in ('NVIDIA Test', '12 GB graphics memory', '32 GB system memory', 'Test CPU', '6 cores'):
-        assert fact in w._hardware_status.text()
+    # 1531: each fact has one visible, named label and hides its manual input.
+    assert [label.text() for _, label in w._hardware_fields] == [
+        'NVIDIA Test', '12 GB', '32 GB', 'Test CPU', '6']
+    for control, label in w._hardware_fields:
+        assert label.isVisible() and control.isHidden()
+        assert label.accessibleName() == control.accessibleName()
+        assert label.accessibleDescription() == label.text()
+    assert w._hardware_status.isHidden()
     assert w._check_btn.text() == w._check_btn.accessibleName() == 'Run again'
     assert w._app.config == {'ui': {'listening_display': w._app.config['ui']['listening_display']}}
     w._check_btn.setFocus()
@@ -84,12 +86,12 @@ def test_check_stays_grouped_during_work_and_failure_can_retry(window, monkeypat
     w._check_btn.click()
     jobs.pop()()
     assert w._check_btn.text() == 'Run again'
-    # 1074: detected facts stay read-only; a failed recheck restores manual entry.
-    assert w._ram.isReadOnly()
+    # 1531: the summary replaces manual inputs until a failed recheck.
+    assert w._ram.isHidden()
     probe.side_effect = OSError('private diagnostic')
     w._check_btn.click()
     jobs.pop()()
-    assert not w._ram.isReadOnly()
+    assert w._ram.isVisible() and not w._ram.isReadOnly()
     w._ram.setValue(24)
     assert w._facts is None
     assert w._hardware_status.isHidden()
@@ -99,7 +101,6 @@ def test_check_handles_missing_graphics_and_processor(window):
     w, probe = window
     probe.return_value = hw.Hardware((), 8 * hw.GIB, '', 4, None)
     w._check_btn.click()
-    assert 'Graphics card not found' in w._hardware_status.text()
-    assert 'Processor not identified' in w._hardware_status.text()
-    assert w._gpu.text() == '' and w._vram.value() == 0
-    assert w._ram.value() == 8
+    # 1531: missing values are explicit in the five-field summary.
+    assert [label.text() for _, label in w._hardware_fields] == [
+        'Graphics card not found', 'Not found', '8 GB', 'Processor not identified', '4']
