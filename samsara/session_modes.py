@@ -42,7 +42,7 @@ through to step 4 instead (fail CLOSED for switches, not fail-open).
 from __future__ import annotations
 from samsara.log import describe_text
 from samsara.kept_dictations import dispatch_session, observe_commit
-from samsara import open_span
+from samsara import open_span, paced_prose
 import logging
 import re
 import string
@@ -1400,6 +1400,7 @@ class SessionModeManager(UtteranceUndoMixin):
         self._clock = clock
         self._fragment_clear_gap_s = max(0.0, float(fragment_clear_gap_s))
         self._last_dictate_dispatch_at: Optional[float] = None
+        self._last_dictate_voice_end_ns: Optional[int] = None
 
         self.mode: SessionMode = SessionMode.COMMAND
         self._stack = UnitOfWorkStack()
@@ -1465,6 +1466,7 @@ class SessionModeManager(UtteranceUndoMixin):
         self._last_scratch_at = None
         self._scratch_redo = None
         self._last_dictate_dispatch_at = None
+        self._last_dictate_voice_end_ns = None
         if (self._retained_draft is not None
                 and initial_mode is SessionMode.DICTATE
                 and self._buffer_dictate_until_commit):
@@ -1796,6 +1798,7 @@ class SessionModeManager(UtteranceUndoMixin):
         return dispatch_session(self, raw_text, signals, onset_context, timing)
 
     @open_span.dispatch
+    @paced_prose.track_staging
     def _dispatch_utterance_locked(self, raw_text: str, signals: UtteranceSignals,
                                    onset_context=None) -> DispatchOutcome:
         self._purge_expired_suppressed()
@@ -2106,13 +2109,7 @@ class SessionModeManager(UtteranceUndoMixin):
         # explicit text-field metadata alone permits paste before the effect.
         if (self._buffer_dictate_until_commit
                 and self.mode is SessionMode.DICTATE):
-            fragment_guard = (
-                self._fragment_clear_gap_s > 0
-                and self._last_dictate_dispatch_at is not None
-                and self._clock() - self._last_dictate_dispatch_at < self._fragment_clear_gap_s
-                and bool(self._dictate_pending_buffer.strip())
-                and not chunk_ends_terminal(self._dictate_pending_buffer)
-            )
+            fragment_guard = paced_prose.protects(self, text)
             literal_payload = match_literal_payload(text)
             if literal_payload is not None:
                 if not passes_switch_anti_hallucination_gate(signals):
@@ -2142,10 +2139,7 @@ class SessionModeManager(UtteranceUndoMixin):
                         return self._do_switch(SwitchMatch(target_mode=SessionMode.AVA))
                     return self._dispatch_hands_free_command(hands_free_match)
 
-        outcome = self._dispatch_in_mode(text, signals=signals)
-        if self._buffer_dictate_until_commit and self.mode is SessionMode.DICTATE:
-            self._last_dictate_dispatch_at = self._clock()
-        return outcome
+        return self._dispatch_in_mode(text, signals=signals)
 
     # -- queue 80: clear the whole staged draft ----------------------------
 

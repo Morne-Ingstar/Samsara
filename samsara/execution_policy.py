@@ -1766,14 +1766,13 @@ def cancel_window_for(command_id: str, app, *, executor=None, reserved: bool = F
 
 
 class _SpeechEdges:
-    """Speech onset / utterance dispatch edges, for holding a window. Edges
-    are ordered by a counter, not a clock: two edges inside one Windows clock
-    tick (~15 ms) must still compare in the order they happened."""
+    """Sequence counters order speech edges even when timestamps are equal."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.seq = 0
         self.last_onset = 0
+        self.last_onset_ns = None
         self.last_dispatch_start = 0
 
 
@@ -2071,6 +2070,7 @@ def note_speech_onset(app=None) -> None:
     with _speech.lock:
         _speech.seq += 1
         _speech.last_onset = _speech.seq
+        _speech.last_onset_ns = time.monotonic_ns()
     op = pending_operation()
     if isinstance(op, TimedOperation) and op.approved is None and not op.converted:
         op.hold()

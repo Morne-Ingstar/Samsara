@@ -33,6 +33,7 @@ def rig(monkeypatch):
     app = SimpleNamespace(config={}, command_executor=SimpleNamespace(commands=commands))
     app.agent = MethodType(lambda self, *args: None, app)
     effects, waits, pasted, removed = [], [], [], []
+    clock = [100.0]
     vocabulary = set(commands) | {'select word', 'select line', 'select sentence',
         'select paragraph', 'select previous', 'insert', 'undo in word', 'redo in word', 'draft spelling', 'greet me'}
 
@@ -63,11 +64,11 @@ def rig(monkeypatch):
         hands_free_command_probe_fn=probe,
         cancel_window_fn=lambda match, run: waits.append(match.phrase) or 0,
         # Text commands must also work during a natural dictation fragment.
-        fragment_clear_gap_s=2,
+        fragment_clear_gap_s=2, clock=lambda: clock[0],
     )
     manager.reset(SessionMode.DICTATE)
     app._session_mode_manager = manager
-    return SimpleNamespace(manager=manager, app=app, effects=effects, waits=waits,
+    return SimpleNamespace(manager=manager, app=app, effects=effects, waits=waits, clock=clock,
                            pasted=pasted, removed=removed,
                            say=lambda text, signals=GOOD: manager.dispatch_utterance(text, signals))
 
@@ -203,8 +204,8 @@ def test_edit_redo_and_counted_scratch(rig):
 ])
 def test_native_formatting_and_clipboard_keep_existing_policy(rig, phrase, paste_first):
     # FINISH IT 1: native formatting/clipboard commands retain 447's app route.
-    rig.manager._fragment_clear_gap_s = 0
     rig.say('synthetic sample')
+    rig.clock[0] += 2  # 1526: the live pace supplies the clear pause.
     draft = rig.manager.draft_document
     before = (draft.document_id, draft.revision, draft.segments, draft.manual_commit)
     assert rig.say(phrase).kind == 'hands_free_command_executed'
@@ -217,8 +218,8 @@ def test_native_formatting_and_clipboard_keep_existing_policy(rig, phrase, paste
 
 @pytest.mark.parametrize('phrase', ['bold', 'italic', 'underline'])
 def test_failed_native_formatting_paste_preserves_draft_and_blocks_effect(rig, phrase):
-    rig.manager._fragment_clear_gap_s = 0
     rig.say('synthetic sample')
+    rig.clock[0] += 2  # 1526: the live pace supplies the clear pause.
     rig.manager._inject_fn = rig.manager._inject_prepared_fn = lambda *args, **kwargs: False
     result = rig.say(phrase)
     assert result.kind == 'hands_free_command_blocked'
@@ -242,8 +243,8 @@ def test_counted_selection_and_snippet_payloads_remain_data(rig, monkeypatch):
     ('highlight selection in obsidian', False), ('submit', True), ('other window', False),
 ])
 def test_explicit_app_commands_keep_original_route(rig, phrase, paste_first):
-    rig.manager._fragment_clear_gap_s = 0
     rig.say('synthetic sample')
+    rig.clock[0] += 2  # 1526: the live pace supplies the clear pause.
     rig.say(phrase)
     assert rig.effects == [phrase]
     assert rig.waits == [phrase]
@@ -298,9 +299,9 @@ def test_case_and_ordinary_commands_do_not_claim_spelling_capture(rig):
 
 @pytest.mark.parametrize('undo', ['scratch that', 'undo', 'delete that'])
 def test_unrelated_app_command_cannot_hide_local_undo(rig, undo):
-    rig.manager._fragment_clear_gap_s = 0
     rig.say('synthetic sample')
     rig.say('question mark')
+    rig.clock[0] += 2  # 1526: the live pace supplies the clear pause.
     rig.say('other window')
     rig.say(undo)
     assert rig.manager.dictate_pending_buffer == 'synthetic sample'

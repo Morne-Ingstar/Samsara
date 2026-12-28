@@ -12,6 +12,8 @@ import logging
 import threading
 import uuid
 
+from samsara.paced_prose import capture_bounds
+
 logger = logging.getLogger(__name__)
 _current = ContextVar('tutorial_capture_owner', default=None)
 
@@ -161,7 +163,8 @@ def carry(source, destination):
 def run(frames, callback, *args, **kwargs):
     context = _current.set(getattr(frames, 'tutorial_owner', None))
     try:
-        return callback(*args, **kwargs)
+        with capture_bounds(kwargs.get('speech_start_ns'), kwargs.get('last_voice_ns')):
+            return callback(*args, **kwargs)
     finally:
         _current.reset(context)
 

@@ -6,7 +6,7 @@
     "plugins/commands/window_switcher.py": 1537,
     "samsara/audio_engine/wake_consumer.py": 1687,
     "samsara/execution_policy.py": 2095,
-    "samsara/session_modes.py": 3345,
+    "samsara/session_modes.py": 3339,
     "samsara/streaming.py": 3211,
     "samsara/ui/command_cheatsheet_qt.py": 1531,
     "samsara/ui/history_view.py": 1771,

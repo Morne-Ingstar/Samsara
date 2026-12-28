@@ -47,9 +47,10 @@ ROWS = [
 ]
 # 415's default literal-only policy supersedes these older admission rows.
 # Keep their existing node IDs so CI can compare every original case.
+# 1526: the short pause protects the draft even after terminal punctuation.
 ROWS = [pytest.param(text, 'dictate_staged' if text in {
     'scroll down', 'page up', 'open', 'find tab', 'Um, SHOW COMMANDS!',
-} else expected, previous, id=f'{text}-{expected}-{previous}')
+} or previous == 'A finished thought.' else expected, previous, id=f'{text}-{expected}-{previous}')
         for text, expected, previous in ROWS]
 
 
