@@ -1,4 +1,4 @@
-"""Ava requests that need no AI model: play a playlist, count open tickets.
+"""Ava requests that need no AI model: playlists, tickets and the shop sign.
 
 parse_quick_intent() is pure. consume() is the hookup: it claims only a whole
 matching sentence and runs it in Ava's ordered worker lane, so it works with
@@ -32,6 +32,13 @@ _OVERVIEW = re.compile("|".join((
     rf"what do {_TICKETS} look like",
     r"(?:what is|what's|whats|what tickets are|which tickets are) waiting (?:on|for) me",
 )))
+_SHOP_COMMAND = re.compile(
+    r"(?:please,? )?"
+    r"(?:(?P<close>put the closed sign up|close up shop|we're closed|stop all work)"
+    r"|(?P<open>take the closed sign down|put the open sign up|open shop|we're open(?: again)?))"
+    r"(?: (?:rest of the day|for today|for the day))?(?:,? please)?")
+_SHOP_STATUS = {"closed": "Yes, we're closed.", "open": "No, we're open."}
+_SHOP_UNREACHABLE = "I couldn't reach the sign, so nothing has changed."
 
 
 def _normalise(utterance):
@@ -48,6 +55,13 @@ def parse_quick_intent(utterance):
     phrase = _normalise(utterance)
     if not phrase or len(phrase) > 160:
         return None
+    # Keep questions and sentence breaks out of the write allowlist.
+    shop_phrase = " ".join(utterance.casefold().replace("\u2019", "'").split())
+    if shop_phrase.rstrip("?!.") == "are we closed":
+        return {"action": "shop", "shop_action": "status"}
+    match = _SHOP_COMMAND.fullmatch(shop_phrase.rstrip("!."))
+    if match:
+        return {"action": "shop", "shop_action": match.lastgroup}
     if _OVERVIEW.fullmatch(phrase):
         return {"action": "tickets_overview"}
     match = _PLAYLIST.fullmatch(phrase)
@@ -91,8 +105,8 @@ def summarize_tickets(document):
             f"If you want it, say hey Ava, resume ticket {newest.get('id')}.")
 
 
-def fetch_tickets():
-    """One bounded loopback GET through the existing Cockpit client."""
+def _quick_cockpit():
+    """Use the existing loopback client with the quick-request timeout."""
     import requests
     from samsara.cockpit_client import CockpitClient
 
@@ -101,7 +115,75 @@ def fetch_tickets():
         with requests.Session() as session:
             session.trust_env = False
             return session.request(method, url, **options)
-    return CockpitClient(request=quick)._json("GET", "/api/tickets")
+    return CockpitClient(request=quick)
+
+
+def fetch_tickets():
+    return _quick_cockpit()._json("GET", "/api/tickets")
+
+
+def _shop_state(client, action=None):
+    if action is None:
+        document = client._json("GET", "/api/shop")
+    else:
+        document = client._json("POST", "/api/shop", {"action": action})
+    if (document.get("schema") != "cockpit.shop.v1"
+            or document.get("state") not in ("open", "closed")
+            or not {"since", "finishing", "other_pause"} <= document.keys()
+            or type(document["finishing"]) is not int or document["finishing"] < 0):
+        raise ValueError("invalid shop data")
+    return document
+
+
+def _shop_reply(app, turn_queue, action):
+    from requests.exceptions import ConnectTimeout, RequestException
+    from samsara.cockpit_client import CockpitError
+
+    client = _quick_cockpit()
+    before = _shop_state(client)["state"]
+    if action == "status":
+        return _SHOP_STATUS[before]
+    target = "closed" if action == "close" else "open"
+    if before == target:
+        return f"We're already {target}."
+    # The preflight read can finish after a cancellation. Check before writing.
+    if not turn_queue.can_deliver(app):
+        return None
+    try:
+        result = _shop_state(client, action)
+    except CockpitError as exc:
+        # A lost reply can hide a successful write. Read once and never retry it.
+        if (not isinstance(exc.__cause__, RequestException)
+                or isinstance(exc.__cause__, ConnectTimeout)):
+            raise
+        if not turn_queue.can_deliver(app):
+            return None
+        return _SHOP_STATUS[_shop_state(client)["state"]]
+    if result["state"] != target:
+        return _SHOP_STATUS[result["state"]]
+    if action == "open":
+        return "We're open."
+    text = "Closed. Nothing new starts until you open."
+    count = result["finishing"]
+    if count:
+        jobs = {1: "One job is", 2: "Two jobs are"}.get(count, f"{count} jobs are")
+        text += f" {jobs} finishing safely."
+    return text
+
+
+def _shop_turn(app, ava, turn_queue, action):
+    if not turn_queue.can_deliver(app):
+        return
+    try:
+        text, kind = _shop_reply(app, turn_queue, action), "success"
+    except ValueError:
+        text, kind = _SHOP_UNREACHABLE, "warning"
+    with turn_queue.ownership_lock(app):
+        if text is None or not turn_queue.can_deliver(app):
+            return
+        spoken = ava.speak_as(app, text, source="SAMSARA")
+        ava._set_turn_outcome(app, ("Shop sign" if spoken else "Shop sign answer not spoken",
+                                    kind if spoken else "warning"))
 
 
 def _tickets_turn(app, ava, turn_queue):
@@ -156,6 +238,8 @@ def consume(app, remainder, generation, on_done):
         try:
             if intent["action"] == "tickets_overview":
                 _tickets_turn(app, ava, ava_turn_queue)
+            elif intent["action"] == "shop":
+                _shop_turn(app, ava, ava_turn_queue, intent["shop_action"])
             else:
                 _music_turn(app, ava, ava_turn_queue, intent, generation, remainder)
         finally:
