@@ -220,7 +220,7 @@ def refusal(app, reason, *, record=None, action='That action', local_reason=''):
         'unoffered': 'That command was not offered for this request. Nothing was run.',
         'ungrounded_args': 'I could not bind those arguments to your request. Nothing was run.',
         'no_command': "There is no Samsara command for that request in this installation. Say 'what can I say' to open the Command Reference.",
-        'lookup_incomplete': "I couldn't find the right command yet. Which command or target do you mean?",
+        'lookup_incomplete': "I couldn't find the right command. Say \"what can I say\" to see them all.",
         'execution_failed': 'That action failed. Completion was not reported.',
         'execution_unknown': "I couldn't verify whether that action completed.",
         'stale_request': 'That request is no longer current. Nothing was run.',

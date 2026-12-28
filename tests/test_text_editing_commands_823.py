@@ -54,7 +54,7 @@ def test_word_keeps_com_tier_and_other_editors_use_global_fallback(monkeypatch, 
 def test_bare_make_asks_before_capture_or_model(rig, app, executor, monkeypatch):
     monkeypatch.setattr(selection, "capture", lambda: pytest.fail("bare request captured text"))
     assert executor.process_text("make selection", app, force_commands=True).claimed
-    assert app.spoken[-1] == "Make it how? For example: make the selection shorter."
+    assert app.spoken[-1] == "Say how to change it. For example: make the selection shorter."
     assert session.pending() is None
 
 

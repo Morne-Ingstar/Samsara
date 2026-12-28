@@ -242,7 +242,8 @@ def test_ambiguous_route_clarifies_without_http(harness, monkeypatch, words):
     monkeypatch.setattr(tickets, 'HTTPConnection', lambda *a, **kw: pytest.fail('unexpected HTTP'))
     harness.ask(words)
     harness.drain()
-    assert harness.speech[0][0].startswith('Which ticket number?')
+    # Prompt 1515 gives the full retry phrase.
+    assert harness.speech[0][0] == 'Say resume ticket T seven.'
     assert harness.completed == ['done'] and harness.calls == []
 
 

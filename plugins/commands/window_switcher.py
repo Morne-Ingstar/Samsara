@@ -715,7 +715,7 @@ def handle_window_switch(app, remainder):
         return False
     letters = _parse_letters(remainder or '')
     if not letters:
-        _speak(app, "Which window? Say window switch B.")
+        _speak(app, "Say window switch B.")
         return True
 
     entry = _resolve(app, letters[0])
@@ -744,7 +744,7 @@ def handle_window_bring(app, remainder):
         return False
     letters = _parse_letters(remainder or '')
     if not letters:
-        _speak(app, "Which window? Say window bring B.")
+        _speak(app, "Say window bring B.")
         return True
 
     entry = _resolve(app, letters[0])
@@ -772,7 +772,7 @@ def handle_window_move(app, remainder):
         return False
     letters = _parse_letters(remainder or '')
     if not letters:
-        _speak(app, "Which window? Say window move B to monitor 2.")
+        _speak(app, "Say window move B to monitor 2.")
         return True
 
     entry = _resolve(app, letters[0])
@@ -826,7 +826,7 @@ def handle_window_mute(app, remainder):
         return False
     letters = _parse_letters(remainder or '')
     if not letters:
-        _speak(app, "Which window? Say window mute C.")
+        _speak(app, "Say window mute C.")
         return True
 
     entry = _resolve(app, letters[0])
@@ -851,7 +851,7 @@ def handle_window_unmute(app, remainder):
         return False
     letters = _parse_letters(remainder or '')
     if not letters:
-        _speak(app, "Which window? Say window unmute C.")
+        _speak(app, "Say window unmute C.")
         return True
 
     entry = _resolve(app, letters[0])
@@ -878,7 +878,7 @@ def handle_window_close(app, remainder):
         return False
     letters = _parse_letters(remainder or '')
     if not letters:
-        _speak(app, "Which window? Say window close D.")
+        _speak(app, "Say window close D.")
         return True
 
     letter = letters[0].upper()

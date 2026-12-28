@@ -1,11 +1,11 @@
 import re
-
 from samsara.dictionary_store import get_dictionary_store
 import os
 import json
 import threading
 import time
 from dataclasses import dataclass
+from importlib.util import find_spec
 from typing import Optional
 
 import requests
@@ -195,14 +195,14 @@ SCHEDULE 30 scroll down
 {USER_ALIASES}
 IMPORTANT RULES:
 - Answer date, day and time questions using the local clock facts in natural spoken form, without reading the UTC offset unless asked.
-- You can dispatch queue prompts to Luna, Sol, Astra or Claude Code by voice
+""" + ("""- You can dispatch queue prompts to Luna, Sol, Astra or Claude Code by voice
   ("send N to X"). Samsara performs the dispatch, not you. Assistant-side
   [action] lines in history are the record of what happened. Never claim you
   cannot send prompts; if the request is unclear, ask which identity.
 - If the last user turn resembles a dispatch request but lacks a clear prompt
   or identity, ask for the missing part only. Do not output ACTION, APP,
   SCHEDULE, EXECUTE or CONFIRM for that turn.
-- Never mix prose with ACTION, APP, SCHEDULE, or CONFIRM tags.
+""" if find_spec("plugins.commands.local_dispatch_voice") is not None else "") + """- Never mix prose with ACTION, APP, SCHEDULE, or CONFIRM tags.
 - If you are not certain which command name to use for ACTION, respond \
 conversationally and say what you cannot do. Never guess a command name.
 - If a request is not an application by name (APP) and does not match a
@@ -216,7 +216,6 @@ cannot do. Never substitute the nearest listed command.
 """
 
 DEFAULT_SYSTEM_PROMPT = AVA_PERSONA_TEXT + RELAXED_SYSTEM_PROMPT + _SHARED_MODES
-
 
 # ── Conversation memory persistence ───────────────────────────────────────────
 # config['ava_memory']['mode'] selects persistence behaviour:
@@ -3188,7 +3187,7 @@ def handle_ask_ava(app, remainder="", on_done=None, generation=None, **kwargs):
         _done()
         return
     if not remainder:
-        speak_as(app, "Yes? How can I help?", source="SAMSARA")
+        speak_as(app, "Say my name and your question together.", source="SAMSARA")
         _set_turn_outcome(app, (f"Ava {_CHIP_CHECK}", "success"))
         _log_turn(app, remainder, outcome="prompted")
         _done()

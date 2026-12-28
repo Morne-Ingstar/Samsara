@@ -375,7 +375,7 @@ def handle_claude_message_prepare(app, remainder):
     """Sends your message to the verified Claude conversation immediately."""  # PLACEHOLDER COPY (1031a)
     body = shape_body(remainder)
     if not body:
-        _speak(app, "Tell Claude what?")
+        _speak(app, "Say your message right after tell Claude.")
         return DispatchResult(DispatchState.FAILED, "claude message prepare", "claude message prepare",
                               {"reason": "empty message"})
 

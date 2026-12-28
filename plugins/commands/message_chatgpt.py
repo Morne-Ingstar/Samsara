@@ -120,7 +120,7 @@ def handle_chatgpt_message_prepare(app, remainder):
         return ask_default(app, "chat gpt " + (remainder or ""))
     body = shape_body(remainder)
     if not body:
-        _speak(app, "Ask ChatGPT what?")
+        _speak(app, "Say your question right after ask ChatGPT.")
         return _result(DispatchState.FAILED, reason="empty message")
     hwnd, title, conversation = window
     if adapter.find_composer(hwnd) is None:

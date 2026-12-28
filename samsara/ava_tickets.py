@@ -134,7 +134,7 @@ def _lookup(ticket_id) -> tuple[Answer, dict]:
         )
 
     if not ticket_id or not re.fullmatch(r"T[1-9][0-9]*", ticket_id):
-        return result(Answer("Which ticket number? Say resume ticket T seven.",
+        return result(Answer("Say resume ticket T seven.",
                              "clarification", reason="invalid_id"), "bad_request_id")
     connection = HTTPConnection("127.0.0.1", _PORT, timeout=_TIMEOUT)
     try:

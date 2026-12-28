@@ -137,7 +137,7 @@ def ask(app, question):
         notice(app, "Enable Hermes in Settings and accept its notice first.")
         return DispatchState.FAILED
     if not question.strip():
-        notice(app, "Ask Hermes what?")
+        notice(app, "Say your question right after ask Hermes.")
         return DispatchState.FAILED
     agent = channel(app)
     generation = reply_digest.generation("hermes")

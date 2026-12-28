@@ -146,7 +146,7 @@ def handle_remind_me_to(app, remainder="", **kwargs):
         task = parts[0].strip()
         interval_text = parts[1].strip()
         if not task:
-            _speak(app, "What should I remind you to do?")
+            _speak(app, "Say remind me to, then the task and the time.")
             return True
         seconds, err = _parse_duration(interval_text)
         if err or not seconds:
@@ -171,7 +171,7 @@ def handle_remind_me_to(app, remainder="", **kwargs):
         task = remainder[:at_match.start()].strip()
         time_str = at_match.group(1).strip()
         if not task:
-            _speak(app, "What should I remind you to do?")
+            _speak(app, "Say remind me to, then the task and the time.")
             return True
         hhmm = _parse_time(time_str)
         if hhmm is None:
@@ -236,7 +236,7 @@ def handle_cancel_reminder(app, remainder="", **kwargs):
 
     remainder = (remainder or "").strip()
     if not remainder:
-        _speak(app, "Which reminder should I cancel?")
+        _speak(app, "Say cancel reminder and its name.")
         return True
 
     reminders = nm.get_all_reminders()

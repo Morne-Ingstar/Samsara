@@ -74,7 +74,8 @@ def test_c5_punctuation_edit_cannot_open_correction_learning(rig, make_executor,
 
 @pytest.mark.parametrize('reason,fragment', [
     ('registry_unavailable', "can't read Samsara's commands"),
-    ('no_command', 'no Samsara command'), ('lookup_incomplete', "right command yet"),
+    ('no_command', 'no Samsara command'), # Prompt 1515 changes the refusal wording. Preserve its gate node ID.
+    pytest.param('lookup_incomplete', "right command.", id="lookup_incomplete-right command yet"),
     ('pack_disabled', 'pack which is off'), ('out_of_scope', 'different app or context'),
     ('adapter_unavailable', 'cannot run it through this route'),
     ('execution_failed', 'failed'), ('execution_unknown', "couldn't verify"),

@@ -100,7 +100,7 @@ def last_dictation(app) -> str:
 def insert_snippet(app, remainder):
     """Types a snippet you saved earlier, such as insert sign off.
 
-    The name must match exactly. A near miss asks which one you meant and
+    The name must match exactly. A near miss suggests a name and
     types nothing -- putting the wrong paragraph into your document without
     saying so would be worse than doing nothing.
     """
@@ -108,7 +108,7 @@ def insert_snippet(app, remainder):
     if not name:
         names = [r.get("name") for r in snippets.load_snippets()][:3]
         hint = (" Try " + ", ".join(f'"insert {n}"' for n in names)) if names else ""
-        _chip(app, "insert what?", "warning")
+        _chip(app, "say the snippet name", "warning")
         _say(app, "Say insert and the name of a snippet." + hint)
         return DispatchState.FAILED
 
@@ -117,8 +117,8 @@ def insert_snippet(app, remainder):
     if record is None:
         suggestions = snippets.suggest_names(name, records=records)
         if suggestions:
-            _chip(app, f'did you mean "{suggestions[0]}"?', "warning")
-            _say(app, f'No snippet called {name}. Did you mean {suggestions[0]}?')
+            _chip(app, f'say "insert {suggestions[0]}"', "warning")
+            _say(app, f'No snippet called {name}. Say "insert {suggestions[0]}".')
         else:
             _chip(app, f'no snippet "{name}"', "error")
             _say(app, f"There is no snippet called {name}.")
@@ -157,7 +157,7 @@ def save_snippet(app, remainder):
     """
     name = (remainder or "").strip()
     if not name:
-        _chip(app, "name it what?", "warning")
+        _chip(app, "say the snippet name", "warning")
         _say(app, 'Say "save snippet" and the name you want to give it.')
         return DispatchState.FAILED
 

@@ -429,7 +429,7 @@ def handle_cube_page(app, remainder):
             return True
         page = _page % total + 1
     elif page is None:
-        _speak(app, "Which page? Say cube page two.")
+        _speak(app, "Say cube page two.")
         return True
     if page < 1 or page > total:
         _speak(app, f"There {'is' if total == 1 else 'are'} only {total} cube page{'s' if total != 1 else ''}.")

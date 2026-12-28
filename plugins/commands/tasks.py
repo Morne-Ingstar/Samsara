@@ -79,7 +79,7 @@ def _deliver(app, task):
 def handle_add_to_list(app, remainder="", **kwargs):
     """Adds what you say next to your task list."""
     if not remainder or not remainder.strip():
-        _speak(app, "What should I add to your list?")
+        _speak(app, "Say add to list, then the task.")
         return True
     text = remainder.strip()
     task = tasks_store.add_task(text)
@@ -183,7 +183,7 @@ def handle_complete_task(app, remainder="", **kwargs):
     """Marks the task you name as done."""
     pos = _parse_position(remainder)
     if pos is None:
-        _speak(app, "Which task number?")
+        _speak(app, "Say complete task and its number.")
         return True
     active = tasks_store.get_active()
     if pos < 1 or pos > len(active):
@@ -205,7 +205,7 @@ def handle_remove_task(app, remainder="", **kwargs):
     """Deletes the task you name from the list."""
     pos = _parse_position(remainder)
     if pos is None:
-        _speak(app, "Which task number?")
+        _speak(app, "Say remove task and its number.")
         return True
     active = tasks_store.get_active()
     if pos < 1 or pos > len(active):

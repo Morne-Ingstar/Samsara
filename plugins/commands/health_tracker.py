@@ -134,7 +134,7 @@ def handle_pain_level(app, remainder="", **kwargs):
     """
     level, rest = _parse_pain_level(remainder)
     if level is None:
-        _speak(app, "What's your pain level, 1 to 10?")
+        _speak(app, "Say pain level, then a number from 1 to 10.")
         return True
 
     data = {"level": level}
@@ -171,7 +171,7 @@ def handle_medication(app, remainder="", **kwargs):
     'took ibuprofen 400mg' or 'took paracetamol'.
     """
     if not remainder or not remainder.strip():
-        _speak(app, "What did you take?")
+        _speak(app, "Say took, then the medicine and the dose.")
         return True
 
     name, dose, note = _parse_medication(remainder)
@@ -204,7 +204,7 @@ def handle_symptom(app, remainder="", **kwargs):
     'symptom my knees are stiff today'.
     """
     if not remainder or not remainder.strip():
-        _speak(app, "What symptom should I log?")
+        _speak(app, "Say symptom, then what you feel.")
         return True
 
     text = remainder.strip()

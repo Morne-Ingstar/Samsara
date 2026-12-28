@@ -328,7 +328,7 @@ def propose_and_stage(app, instruction: str) -> bool:
     parts = intent.selection_edit_parts(instruction)
     if parts and not parts[1]:
         verb = parts[0].split()[0].title()
-        _notice(app, f"{verb} it how? For example: {verb.lower()} the selection shorter.")
+        _notice(app, f"Say how to change it. For example: {verb.lower()} the selection shorter.")
         return False
     action = intent.selection_action(instruction)
     original, target = capture()

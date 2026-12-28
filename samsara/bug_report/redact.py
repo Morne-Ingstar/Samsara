@@ -15,7 +15,7 @@ _SHAPES = tuple(re.compile(p) for p in (
 _FIXED_ERRORS = frozenset((
     "Recording failed", "Mic unavailable.", "Microphone unavailable.",
     "Hermes is switched off. Enable it in Settings > Commands.",
-    "Hermes couldn't start its background turn.", "Ask Hermes what?",
+    "Hermes couldn't start its background turn.", "Say your question right after ask Hermes.",
     "refused: focus lock", "refused: nothing staged", "refused: unclear",
     "refused: say it again", "nothing to correct", "nothing to take back",
     "sent, unconfirmed", "word not found",

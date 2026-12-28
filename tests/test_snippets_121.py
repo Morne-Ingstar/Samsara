@@ -304,7 +304,8 @@ def test_an_unknown_name_suggests_and_types_nothing(plugin, home):
 
     assert app.typed == []
     label, kind = app.chips[-1]
-    assert "did you mean" in label and "sign off" in label
+    # Prompt 1515 gives an explicit retry phrase.
+    assert label == 'say "insert sign off"'
     assert kind == "warning"
 
 
@@ -323,7 +324,7 @@ def test_insert_with_no_name_asks_rather_than_guessing(plugin, home):
     app = _App()
     assert plugin.insert_snippet(app, "") is DispatchState.FAILED
     assert app.typed == []
-    assert app.chips[-1][0] == "insert what?"
+    assert app.chips[-1][0] == "say the snippet name"
     assert "sign off" in " ".join(app.spoken)      # it offers what there is
 
 

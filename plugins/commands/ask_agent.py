@@ -50,7 +50,7 @@ def _failure(name: str, exc: Exception) -> str:
 
 def ask_cli(app, name: str, question: str):
     if not question.strip():
-        _say(app, f"Ask {name} what?", source="SAMSARA")
+        _say(app, f"Say your question right after ask {name}.", source="SAMSARA")
         return DispatchState.FAILED
     _thinking(app, True)
     generation = reply_digest.generation(name)
