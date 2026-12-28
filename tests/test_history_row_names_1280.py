@@ -87,8 +87,12 @@ def test_long_excerpt_collapses_whitespace_and_stays_short(view):
 def test_concealed_words_are_not_exposed_in_name(view, reason):
     view._render_rows([row(1, 'Synthetic concealed words', privacy_reason=reason)], append=False)
     spoken = name(view, items(view)[0])
-    assert 'Synthetic concealed words' not in spoken
-    assert ('Could not check where' if reason == 'unverified_target' else 'password field') in spoken
+    # 1533 names retained words and their delivery warning without exposing password text.
+    if reason == 'unverified_target':
+        assert spoken == '2026-11-19 10:20:30, Not confirmed, Synthetic concealed words'
+    else:
+        assert 'Synthetic concealed words' not in spoken
+        assert 'password field' in spoken
 
 
 def test_append_and_reload_supply_current_names(view):

@@ -1,4 +1,4 @@
-"""1275: synthetic words survive unknown targets without automatic previews."""
+"""1275: retained words survive unknown targets without previewing them on Home."""
 from types import SimpleNamespace as NS
 import time
 
@@ -53,8 +53,11 @@ def test_storage_policy_and_reopen(app, monkeypatch, reason, keep, tmp_path):
     finally:
         other.close()
     assert presentation(row, True)[0] == ('hidden' if reason else f'“{WORDS}”')
-    if reason:
+    # 1533 displays retained words in History; withheld rows remain concealed.
+    if withheld:
         assert WORDS not in hv.list_text(row)
+    else:
+        assert hv.list_text(row) == WORDS
     if withheld:
         assert row['app_context'] == '' and row['audio_path'] is None
         assert hv.copy_text(row) == ''
@@ -125,19 +128,17 @@ def test_collapsed_row_has_direct_copy_and_paste_actions(app, qapp, monkeypatch,
         view._render_rows([row], append=False)
         item = view._list.item(1)
         widget = view._list.itemWidget(item)
-        assert WORDS not in widget.text_label.text()
-        assert widget.text_label.toolTip() == ''
-        assert not widget.show_button.isHidden()
+        # 1533 makes the standard preview and text tooltip available immediately.
+        assert ' '.join(widget.text_label.text().split()) == WORDS
+        assert widget.text_label.toolTip() == hv.plain_tooltip(WORDS)
+        assert not hasattr(widget, 'show_button')
         assert not widget.copy_button.isHidden()
         assert not widget.paste_again_button.isHidden()
         monkeypatch.setattr(view, '_set_clipboard', lambda text: copied.append(text))
         widget.copy_button.click()
         widget.paste_again_button.click()
         assert copied == armed == [WORDS]
-        widget.show_button.click()
-        assert widget.full_text == WORDS and widget.show_button.text() == 'Hide'
-        widget.show_button.click()
-        assert WORDS not in widget.full_text
+        assert widget.full_text == WORDS
         assert widget.relayout(850) > hv._ROW_MIN_HEIGHT
     finally:
         view.deleteLater()
@@ -149,14 +150,13 @@ def test_detail_selection_and_reselection_require_show(app, qapp):
     card = hv._DetailCard(lambda: None, lambda: None, lambda: None)
     try:
         card.show_row(row)
-        assert WORDS not in card.toPlainText()
-        assert row['raw_text'] not in card.heard_as.text()
-        card.show_button.click()
+        # 1533 displays both versions immediately on selection and reselection.
+        assert not hasattr(card, 'show_button')
         assert card.toPlainText() == WORDS
         assert row['raw_text'] in card.heard_as.text()
         card.show_row(row)
-        assert WORDS not in card.toPlainText()
-        assert card.heard_as.text() == ''
+        assert card.toPlainText() == WORDS
+        assert row['raw_text'] in card.heard_as.text()
     finally:
         card.deleteLater()
 

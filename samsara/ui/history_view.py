@@ -28,13 +28,12 @@ always rendered as PLAIN text: QLabel's default AutoText treats a dictated
 """
 
 import html
-import re
 from pathlib import Path
 from collections import namedtuple
 from datetime import datetime, timedelta
 
 from PySide6.QtCore import Qt, Signal, Slot, QTimer, QSize, QSettings, QRect, QPoint
-from PySide6.QtGui import QFontMetrics, QKeySequence, QShortcut, QTextLayout, QFont
+from PySide6.QtGui import QFontMetrics, QKeySequence, QShortcut, QTextLayout, QTextOption, QFont
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLayout, QFrame,
     QListWidget, QListWidgetItem, QAbstractItemView, QButtonGroup,
@@ -47,6 +46,9 @@ from samsara import outcome_ring
 from samsara.message_durations import ReceiptDwell, message_duration_ms, restore_receipt_text as _safe_set_text
 from samsara.ui import history_entry_navigation, theme
 from samsara.ui import history_unverified_qt
+from samsara.ui.history_row_text import (
+    UNVERIFIED_LABEL, UNVERIFIED_WARNING, display_text, is_corrected, recoverable, text_is_withheld,
+)
 from samsara.ui.history_source import _elide_plain, row_context
 from samsara.ui.history_status import summary_text, SCOPE_LAST_7_DAYS as _SCOPE_LAST_7_DAYS
 from samsara.runtime import thread_registry
@@ -123,6 +125,7 @@ KIND_NOT_TYPED = "not_typed"
 KIND_FAILED = "failed"
 KIND_NO_SPEECH = "no_speech"
 KIND_CORRECTED = "corrected"
+KIND_NOT_CONFIRMED = "not_confirmed"
 
 Outcome = namedtuple("Outcome", "label kind")
 
@@ -183,25 +186,6 @@ def is_no_speech_attempt(row: dict) -> bool:
 _is_empty_wake_attempt = is_no_speech_attempt
 
 
-def _normalise_words(text: str) -> str:
-    return re.sub(r"[^\w]+", " ", (text or "").casefold()).strip()
-
-
-def is_corrected(row: dict) -> bool:
-    """True when post-processing changed the WORDS Whisper heard (smart
-    correction, vocabulary, number rules) -- not just case, spacing or
-    punctuation, which every row gets. Measured on the owner's store: word
-    changes on ~8% of dictations; case/punctuation-only changes on ~55%,
-    which would put the marker on most rows and mean nothing."""
-    if row.get('entry_type') != 'dictation':
-        return False
-    raw = str(row.get('raw_text') or '')
-    shown = str(row.get('display_text') or '')
-    if not raw.strip() or not shown.strip():
-        return False
-    return _normalise_words(raw) != _normalise_words(shown)
-
-
 def row_outcome(row: dict) -> "Outcome | None":
     """What happened to this entry, as a short label, or None for plain
     typed dictation."""
@@ -232,6 +216,8 @@ def row_pills(row: dict) -> list:
     outcome = row_outcome(row)
     if outcome is not None:
         pills.append(outcome)
+    if recoverable(row):
+        pills.append(Outcome(UNVERIFIED_LABEL, KIND_NOT_CONFIRMED))
     if is_corrected(row):
         pills.append(Outcome("Corrected", KIND_CORRECTED))
     return pills
@@ -240,7 +226,6 @@ def row_pills(row: dict) -> list:
 def list_text(row: dict) -> str:
     """The text a row shows: whitespace collapsed to one line, and the
     recorder's placeholder strings turned into plain language."""
-    from samsara.ui.history_row_text import display_text
     return display_text(row, _row_text(row), is_no_speech_attempt(row))
 
 
@@ -249,9 +234,10 @@ def copy_text(row: dict) -> str:
     have been), with its line breaks. Nothing for no-speech/failed rows."""
     if is_no_speech_attempt(row) or str(row.get('entry_type')) == 'failed':
         return ""
-    if row.get('privacy_reason') not in (None, '', 'unverified_target'):
+    if text_is_withheld(row):
         return ""
-    return _row_text(row)
+    text = _row_text(row)
+    return text if text.strip() else ""
 
 
 def meta_text(row: dict) -> str:
@@ -711,6 +697,9 @@ def elide_lines(text: str, font: QFont, width: int, max_lines: int) -> "tuple[st
     breaks, number of lines)."""
     width = max(int(width), 20)
     layout = QTextLayout(text, font)
+    option = QTextOption()
+    option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+    layout.setTextOption(option)
     layout.beginLayout()
     lines = []
     while len(lines) < max_lines:
@@ -854,9 +843,12 @@ def _build_day_header_widget(label: str, parent: QWidget | None = None) -> QWidg
 
 
 def _pill(outcome: Outcome, parent: QWidget | None = None) -> QLabel:
-    text_colour, background = _pill_colours()[outcome.kind]
+    text_colour, background = _pill_colours()[KIND_NOT_TYPED if outcome.kind == KIND_NOT_CONFIRMED else outcome.kind]
     pill = _plain_label(outcome.label, "historyPill", parent)
     pill.setProperty("kind", outcome.kind)
+    if outcome.kind == KIND_NOT_CONFIRMED:
+        pill.setToolTip(UNVERIFIED_WARNING)
+        pill.setAccessibleName(UNVERIFIED_WARNING)
     pill.setStyleSheet(
         f"color: {text_colour}; background: {background}; border: none; border-radius: 9px;"
         f" padding: 1px 8px; font-size: {theme.TYPE_MIN}px; font-weight: 600;"
@@ -890,16 +882,13 @@ class _HistoryRow(QWidget):
         if is_no_speech_attempt(row) or str(row.get('entry_type')) == 'failed':
             self.text_label.setStyleSheet(f"color: {theme.TEXT_SECONDARY};")
 
-        meta_row = QHBoxLayout()
-        meta_row.setContentsMargins(0, 0, 0, 0)
-        meta_row.setSpacing(6)
+        meta_row = _FlowLayout(h_spacing=6, v_spacing=4)
         meta_row.addWidget(self.time_label)
         self.pills = [_pill(p, self) for p in row_pills(row)]
         for pill in self.pills:
             meta_row.addWidget(pill)
         self.meta_label = _plain_label(meta_text(row), "historyMeta", self)
-        self.meta_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        meta_row.addWidget(self.meta_label, stretch=1)
+        meta_row.addWidget(self.meta_label)
         body.addLayout(meta_row)
         body.addWidget(self.text_label)
         lay.addLayout(body, stretch=1)
@@ -915,7 +904,7 @@ class _HistoryRow(QWidget):
         lay.addWidget(self.copy_button, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         history_unverified_qt.install_row(self, body)
-        if self.full_text and not row.get('privacy_reason'):
+        if self.full_text and not text_is_withheld(row):
             self.text_label.setToolTip(plain_tooltip(_row_text(row)))
         self._lines = 1
 
@@ -924,10 +913,9 @@ class _HistoryRow(QWidget):
             child.ensurePolished()
 
     def text_width_for(self, row_width: int) -> int:
-        # Use the actual item and layout margins, including the styled card border.
         margins = self.layout().contentsMargins()
-        width = min(row_width, self.width())
-        return max(width - margins.left() - margins.right() - self.layout().spacing() - _COPY_BTN_WIDTH, 40)
+        action_width = 0 if self.copy_button.isHidden() else self.layout().spacing() + self.copy_button.width()
+        return max(row_width - margins.left() - margins.right() - action_width, 40)
 
     def relayout(self, row_width: int) -> int:
         """Re-wrap the text for `row_width` and return the height the row
@@ -937,11 +925,11 @@ class _HistoryRow(QWidget):
         self.text_label.setText(shown)
         pills_w = sum(p.sizeHint().width() + 6 for p in self.pills)
         meta_fm = QFontMetrics(self.meta_label.font())
-        self.meta_label.setText(meta_fm.elidedText(
-            meta_text(self.row), Qt.TextElideMode.ElideRight, max(text_w - pills_w - _TIME_COL_WIDTH - 6, 20)))
-        text_h = self._lines * QFontMetrics(self.text_label.font()).lineSpacing()
-        meta_h = max([meta_fm.height()] + [p.sizeHint().height() for p in self.pills])
-        return max(_ROW_MIN_HEIGHT, 2 * _ROW_PAD_V + text_h + 4 + meta_h) + getattr(self, '_recovery_height', 0)
+        context = meta_fm.elidedText(
+            meta_text(self.row), Qt.TextElideMode.ElideRight, max(text_w - pills_w - _TIME_COL_WIDTH - 6, 0))
+        self.meta_label.setText(context)
+        self.meta_label.setVisible(bool(context))
+        return max(_ROW_MIN_HEIGHT, self.layout().heightForWidth(row_width))
 
 
 def _build_load_older_widget(on_click, parent: QWidget | None = None) -> QWidget:
@@ -1064,16 +1052,17 @@ class _DetailCard(QFrame):
             parts.append(f"{seconds:.0f} s" if seconds >= 10 else f"{seconds:.1f} s")
         self.meta.setText(" \u00b7 ".join(parts))
 
-        body = list_text(row) if row.get('privacy_reason') else (copy_text(row) or list_text(row))
-        self.text.setPlainText(body)
+        self.text.setPlainText(copy_text(row) or list_text(row))
         self.fit_text()
         QTimer.singleShot(0, self, self.fit_text)   # cancel if the card is destroyed
 
-        corrected = not row.get('privacy_reason') and is_corrected(row)
+        corrected = is_corrected(row)
         self.heard_as.setVisible(corrected)
         self.copy_original_button.setVisible(corrected)
         if corrected:
             self.heard_as.setText("Heard as: " + " ".join(str(row.get('raw_text') or '').split()))
+        else:
+            self.heard_as.clear()
 
         outcome = row_outcome(row)
         note = ""
@@ -1082,7 +1071,6 @@ class _DetailCard(QFrame):
         self.note.setText(note)
         self.note.setVisible(bool(note))
         self.copy_button.setVisible(bool(copy_text(row)))
-        history_unverified_qt.conceal_detail(self, row)
 
 
 def _size(height: int) -> QSize:
@@ -1412,7 +1400,7 @@ class HistoryView(history_entry_navigation.HistoryEntryNavigation, QWidget):
         self._render_rows(rows, append=append)
 
     def _row_width(self) -> int:
-        return max(self._list.viewport().width() - 2, 200)
+        return max(self._list.viewport().width() - 2 * self._list.spacing(), 200)
 
     def _render_rows(self, rows, append: bool):
         self._list.setUpdatesEnabled(False)
@@ -1449,9 +1437,10 @@ class HistoryView(history_entry_navigation.HistoryEntryNavigation, QWidget):
 
                 item = QListWidgetItem()
                 outcome = row_outcome(row)
-                summary = outcome.label if outcome and outcome.kind != KIND_COMMAND else list_text(row)
+                preview = list_text(row)
+                summary = outcome.label if outcome and outcome.kind != KIND_COMMAND else preview
                 stamp = dt.strftime('%Y-%m-%d %H:%M:%S') if dt else raw_ts
-                item.setData(Qt.ItemDataRole.AccessibleTextRole, f"{stamp}, {_elide_plain(summary, 40)}")
+                history_unverified_qt.name_item(item, row, stamp, summary, preview)
                 item.setData(Qt.ItemDataRole.UserRole, {
                     'id': row.get('id'), 'text': copy_text(row), 'timestamp': raw_ts,
                     'entry_type': str(row.get('entry_type', 'dictation')),
@@ -1619,7 +1608,8 @@ class HistoryView(history_entry_navigation.HistoryEntryNavigation, QWidget):
     def _copy_selected_original(self):
         data = self._current_row_data()
         row = (data or {}).get('row') or {}
-        self._set_clipboard(str(row.get('raw_text') or ''), "Original words copied")
+        if is_corrected(row):
+            self._set_clipboard(str(row.get('raw_text') or ''), "Original words copied")
 
     def _copy_selected_if_list_focused(self):
         if self._list.hasFocus():
