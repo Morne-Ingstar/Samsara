@@ -109,7 +109,7 @@ def is_edit_request(text: str) -> bool:
     # Reading captures the selection but is not an edit request.
     if selection_instruction(text) == "read selection":
         return False
-    if selection_request(text) is not None:
+    if selection_request(text) is not None or selection_edit_parts(text) is not None:
         return True
     # Cleanup aliases are whole requests. The broad stage-reference rule must
     # not reclaim a rejected suffix such as "clean this up later" (1036b).
@@ -187,26 +187,36 @@ def selection_request(text: str) -> "str | None":
     if instruction is not None:
         if instruction in selection_verb_phrases():
             return "selection"
+        if instruction.endswith(" this"):
+            parts = selection_edit_parts(text)
+            if parts and parts[1]:
+                return None  # A complete pronoun edit keeps the automatic target.
         return "selection" if instruction.endswith(" selection") else "bare"
     return None
 
 
-def draft_cleanup_scope(text: str) -> "str | None":
+def draft_cleanup_scope(text: str, *, allow_bare_referents=True) -> "str | None":
     """Only whole cleanup requests; embedded or quoted instructions stay text."""
     instruction = selection_instruction(text)
     if instruction not in {"clean this", "clean up the draft", "clean up the last sentence"}:
         return None
+    if not allow_bare_referents and instruction == "clean this" and _unadorned_request(text) != "clean up":
+        return None
     return "last sentence" if "last sentence" in _normalize(text) else "everything"
+
+
+def _unadorned_request(text):
+    words = _normalize(text).split()
+    while words and words[0].strip(_TRIM) in _LEADING_FILLERS:
+        words.pop(0)
+    return _without_politeness(" ".join(words))
 
 
 def selection_instruction(text: str) -> "str | None":
     """Canonical instruction for a whole request, after leading fillers."""
     if _is_quoted(text):
         return None
-    words = _normalize(text).split()
-    while words and words[0].strip(_TRIM) in _LEADING_FILLERS:
-        words.pop(0)
-    whole = _without_politeness(" ".join(words))
+    whole = _unadorned_request(text)
     for instruction, phrases in selection_phrases().items():
         if whole in phrases:
             return instruction
@@ -219,23 +229,19 @@ def selection_instruction(text: str) -> "str | None":
 
 
 def selection_edit_parts(text):
-    """A leading edit verb, explicit selection referent and trailing instruction.
+    """A leading edit verb, text referent and optional trailing instruction.
 
     Only verbs needing a complement accept arbitrary suffixes. Cleanup stays
     whole-request only, so an embedded 'clean this up later' stays dictation.
     """
     if _is_quoted(text):
         return None
-    whole = _normalize(text)
-    words = whole.split()
-    while words and words[0].strip(_TRIM) in _LEADING_FILLERS:
-        words.pop(0)
-    whole = _without_politeness(" ".join(words))
+    whole = _unadorned_request(text)
+    if whole in APPLY_UTTERANCES:
+        return None
     for instruction, aliases in selection_phrases().items():
         verb = instruction.split()[0]
         if verb not in {"make", "change", "edit", "reformat", "rewrite", "reword", "rephrase"}:
-            continue
-        if not instruction.endswith(" selection"):
             continue
         for alias in sorted(aliases, key=len, reverse=True):
             if whole == alias or whole.startswith(alias + " "):

@@ -42,6 +42,13 @@ def _notice(app, text):
     session._say(app, text)
 
 
+def edit_unavailable_reason(app):
+    from samsara import ai_preferences
+
+    state = ai_preferences.runtime_state(getattr(app, "config", {}) or {}, "editing")
+    return "I did not change anything: no model available." if state.allowed else state.reason
+
+
 def read_back(app, original):
     """Queue sentence chunks on the current voice and its existing interrupt.
 
@@ -354,7 +361,7 @@ def propose_and_stage(app, instruction: str) -> bool:
     # capture contract and the same authorized proposal/stage engine (1036b).
     cleanup, instruction = intent.cleanup_instruction(instruction)
     if not cleanup and (not session.enabled(app) or model.resolve_backend(app) is None):
-        _notice(app, "This edit needs Ava. Turn Ava on and choose a model first.")
+        _notice(app, edit_unavailable_reason(app))
         return False
     session._chip(app, "edit_thinking")
     proposal = session.propose(original, instruction, app,
@@ -485,6 +492,12 @@ def register_commands(module_name: str) -> None:
 def command_for_utterance(text: str) -> "str | None":
     instruction = intent.selection_instruction(text)
     if instruction is not None:
+        from samsara.command_registry import view_tokens
+        from samsara.structural_format import PHRASES
+
+        # Leave exact formatting phrases to the registered local commands.
+        if " ".join(word for word, _, _ in view_tokens(text)) in PHRASES:
+            return None
         instruction = instruction.replace("capitalize", "capitalise").replace("formalize", "formalise")
         return instruction
     if session.pending() is not None:

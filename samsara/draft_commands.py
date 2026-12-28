@@ -162,23 +162,47 @@ def probe_text(manager, text):
 
 def probe_hands_free(manager, text, signals, fragment_guard):
     """Admit local edits before the paced-prose guard, retaining audio gates."""
+    from samsara.ava_edit import intent, session
+    from samsara.dictation_commands import command_payload
     from samsara.session_modes import (
         DispatchOutcome, passes_switch_anti_hallucination_gate, log,
     )
     from samsara.command_catalog import hands_free_media_phrases
     from samsara.log import describe_text
-    if passes_switch_anti_hallucination_gate(signals):
+    clean_audio = passes_switch_anti_hallucination_gate(signals)
+    if clean_audio:
         local = dispatch_local_control(manager, text)
         if local is not None:
             return None, local
     probe = manager._hands_free_command_probe_fn
     match = probe(probe_text(manager, text)) if probe is not None else None
+    app = _app(manager)
+    lookup = getattr(getattr(app, 'command_executor', None), '_registry_entry', None)
+    entry = lookup(match.phrase) if match is not None and lookup is not None else None
+    ava_edit = getattr(getattr(entry, 'handler', None), '__module__', '') == 'plugins.commands.selection_edit'
+    explicit_edit = ava_edit and command_payload(text, app) is not None
+    if not explicit_edit and (ava_edit or match is None):
+        cleanup = intent.draft_cleanup_scope(text) if 'clean' in text.casefold() else None
+        draft_cleanup = (cleanup and bool(manager._draft.text)
+                         and intent.draft_cleanup_scope(text, allow_bare_referents=False) is not None)
+        draft_review = (ava_edit and match.phrase in {'apply', 'discard', 'show the change'}
+                        and session.pending() is not None)
+        if draft_cleanup or draft_review:
+            if clean_audio:
+                return None, None  # The existing mode dispatcher owns draft edits and replies.
+        elif cleanup or ava_edit:
+            if cleanup:
+                # Bypass the later draft-cleanup hook for blocked cleanup aliases.
+                outcome = manager._dispatch_dictate(text, audio_ref=getattr(signals, 'audio_ref', None))
+                manager._last_dictate_dispatch_at = manager._clock()
+                return None, outcome
+            return None, None
     if match is not None:
-        if (fragment_guard and match.dispatch_text not in hands_free_media_phrases()
+        if (fragment_guard and not explicit_edit and match.dispatch_text not in hands_free_media_phrases()
                 and not targets_draft(manager, match.phrase)):
             log.info("[SESSION] paced fragment kept as dictation: %r", describe_text(text))
             return None, manager._dispatch_dictate(text)
-        if not passes_switch_anti_hallucination_gate(signals):
+        if not clean_audio:
             return None, DispatchOutcome(kind="hands_free_command_refused", detail={
                 "phrase": match.phrase, "pending_chars": len(manager._dictate_pending_buffer),
             })

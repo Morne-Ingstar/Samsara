@@ -78,7 +78,7 @@ def propose_and_stage(app, request):
         captured.release()
         return False
     if not cleanup and not session.enabled(app):
-        selection._notice(app, 'This edit needs Ava. Turn Ava on and choose a model first.')
+        selection._notice(app, selection.edit_unavailable_reason(app))
         captured.release()
         return False
     with ownership_lock(app), session._lock:

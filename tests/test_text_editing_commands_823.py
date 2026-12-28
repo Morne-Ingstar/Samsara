@@ -7,7 +7,7 @@ import os
 
 import pytest
 
-from samsara import delivery_verify as dv, text_selection as ts
+from samsara import ai_preferences, delivery_verify as dv, text_selection as ts
 from samsara.ava_edit import intent, model, selection, session
 from tests.test_clean_up_selection_632 import app, rig, executor, SOURCE, RESULT
 
@@ -87,8 +87,9 @@ def test_rewrite_without_authorized_backend_never_calls_model(rig, app, executor
     monkeypatch.setattr(model, "resolve_backend", lambda _: None if enabled else
                         pytest.fail("disabled Ava probed a backend"))
     assert executor.process_text("make the selection shorter", app, force_commands=True).claimed
+    # 1524: the disabled case reports the reason from the current Ava settings.
     expected = ("I did not change anything: no model available." if enabled else
-                "This edit needs Ava. Turn Ava on and choose a model first.")
+                ai_preferences.runtime_state(app.config, "editing").reason)
     assert app.spoken[-1] == expected
     assert session.pending() is None and not rig.pasted
 
