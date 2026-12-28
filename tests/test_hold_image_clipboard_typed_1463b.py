@@ -3,7 +3,7 @@
 import ast
 import ctypes
 import struct
-import subprocess
+from io import BytesIO
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -42,9 +42,10 @@ def install_clipboard(d, monkeypatch, case):
     header = struct.pack('<IiiHHIIiiII', 40, width, height, 1, 24, 0, len(pixels), 0, 0, 0, 0)
     original = {cb.CF_DIB: header + pixels, cb.CF_BITMAP: pixels}
     if case in DIMENSIONS:
-        # Preflight rejects these at GlobalSize, before it reads or decodes pixels.
         image_width, image_height = DIMENSIONS[case]
-        d.fake.size_override[cb.CF_DIB] = len(header) + 3 * image_width * image_height
+        image_bytes = len(header) + 3 * image_width * image_height
+        # 1536f: model the sizes of fitting fixtures without allocating full screenshots.
+        d.fake.size_override[cb.CF_DIB] = image_bytes if case == 'oversized' else len(original[cb.CF_DIB])
     if case == 'unsupported':
         original[0x0201] = b'synthetic unsupported format'
     d.fake.formats = dict(original)
@@ -60,12 +61,14 @@ def install_clipboard(d, monkeypatch, case):
         pipe.poll = lambda: 0 if pipe.kill.called else None
         pipe.kill = Mock()
 
-        def communicate(timeout):
-            if not pipe.kill.called:
-                raise subprocess.TimeoutExpired('synthetic helper', timeout)
-            return b'', b''
+        # 1536f: simulate a helper that fails to send readiness before the startup limit.
+        class SlowStartup(BytesIO):
+            def read(self, size=-1):
+                cb.time.sleep(worker._STARTUP_TIMEOUT_S)
+                return super().read(size)
 
-        pipe.communicate = communicate
+        pipe.stdout = SlowStartup()
+        pipe.wait = Mock(return_value=0)
         monkeypatch.setattr(worker.subprocess, 'Popen', Mock(return_value=pipe))
     elif case == 'late_read':
         def timed_read(fmt):
@@ -199,6 +202,14 @@ def test_image_preflight_gets_one_typed_attempt(hold, monkeypatch, case, mode):
     original = install_clipboard(d, monkeypatch, case)
     sequence = d.fake.seq
     d.mode = mode
+    # 1536f: fitting screenshots paste once, even if keyboard typing would fail.
+    if case in ('1080p', '1440p', '4k'):
+        assert finish_hold(d) is True
+        assert d.target.pasted == [WORDS] and d.fields[43] == WORDS
+        d.sender.assert_not_called()
+        assert d.fake.formats[cb.CF_DIB] == original[cb.CF_DIB] and d.fake.empties == 2
+        assert_hold_result(d, True)
+        return
     preflight = cb.preflight_clipboard
 
     def refuse():
@@ -243,7 +254,8 @@ def test_target_changed_during_preflight_never_types(hold, monkeypatch, focus):
 ])
 def test_unconfirmed_input_keeps_one_full_history_row_and_draft(hold, monkeypatch, mode, received, calls):
     d = hold
-    original = install_clipboard(d, monkeypatch, '1080p')
+    # 1536f: keep exercising typed fallback with an image over the new cap.
+    original = install_clipboard(d, monkeypatch, 'oversized')
     sequence = d.fake.seq
     d.mode = mode
     assert finish_hold(d) is False
@@ -278,7 +290,8 @@ def test_non_image_preflight_refusal_does_not_type(hold):
 
 def test_failed_typed_first_attempt_is_not_repeated(hold, monkeypatch):
     d = hold
-    original = install_clipboard(d, monkeypatch, '1080p')
+    # 1536f: keep the image unsaveable so a second typing attempt would be visible.
+    original = install_clipboard(d, monkeypatch, 'oversized')
     sequence = d.fake.seq
     d.mode = 'refused'
     d.app._foreground_wants_typed_injection = lambda: True
@@ -291,7 +304,8 @@ def test_failed_typed_first_attempt_is_not_repeated(hold, monkeypatch):
 @pytest.mark.parametrize('process', ['slack.exe', 'windowsterminal.exe'])
 def test_multiline_never_submits(hold, monkeypatch, process):
     d = hold
-    original = install_clipboard(d, monkeypatch, '1080p')
+    # 1536f: keep the typed multiline safety check on an image over the cap.
+    original = install_clipboard(d, monkeypatch, 'oversized')
     sequence = d.fake.seq
     monkeypatch.setattr(paste, 'foreground_process_name', lambda *_: process)
     monkeypatch.setattr(cb._user32, 'GetClassNameW',

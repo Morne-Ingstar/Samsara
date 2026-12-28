@@ -7,6 +7,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 if __name__ == '__main__' and not getattr(sys, 'frozen', False):
@@ -17,9 +18,13 @@ from samsara import clipboard_snapshot as snapshot
 from samsara.clipboard_snapshot import Unsaveable, UnsaveableKind
 
 
-_MAGIC = b'SCB2'
+_READY = b'RDY!'
+_MAGIC = b'SCB3'
+_LARGE = b'SIZE'
+_SIZE = struct.Struct('<I')
 _HEADER = struct.Struct('<4sIQIHB')  # magic, sequence, HWND, PNG ID, count, flags
 _FORMAT = struct.Struct('<II')       # format ID, byte count
+_STARTUP_TIMEOUT_S = 2.0
 _EXIT_GRACE_S = 0.075
 
 
@@ -63,25 +68,42 @@ def _write_result(output, saved):
         output.write(raw)
 
 
-def _read_result(cb, data):
-    if not data.startswith(_MAGIC):
-        return Unsaveable(UnsaveableKind(data.decode('ascii')))
+def _read_exact(pipe, size):
+    data = pipe.read(size)
+    if len(data) != size:
+        raise ValueError('incomplete clipboard preflight frame')
+    return data
 
-    _, sequence, owner, png_format, count, flags = _HEADER.unpack_from(data)
-    # A read can add PNG and DIBV5 during image preparation.
+
+def _read_result(cb, pipe, ready, admit_large):
+    magic = _read_exact(pipe, len(_MAGIC))
+    if magic == _READY:
+        ready()
+        magic = _read_exact(pipe, len(_MAGIC))
+    elif magic in (_MAGIC, _LARGE):
+        raise ValueError('clipboard preflight payload arrived before readiness')
+    if magic == _LARGE:
+        size, = _SIZE.unpack(_read_exact(pipe, _SIZE.size))
+        if not snapshot.LARGE_PAYLOAD_BYTES <= size <= snapshot.PREFLIGHT_BYTES:
+            raise ValueError('invalid clipboard preflight size report')
+        admit_large()
+        magic = _read_exact(pipe, len(_MAGIC))
+    if magic != _MAGIC:
+        return Unsaveable(UnsaveableKind((magic + pipe.read(32)).decode('ascii')))
+
+    _, sequence, owner, png_format, count, flags = _HEADER.unpack(
+        magic + _read_exact(pipe, _HEADER.size - len(_MAGIC)))
     if count > cb._MAX_SNAPSHOT_FORMATS + 2 or flags >> (1 + len(cb._FENCED_PRIVATE_CLIPBOARD_FORMATS)):
         raise ValueError('invalid clipboard preflight header')
     saved = cb.ClipboardSnapshot()
-    offset = _HEADER.size
+    remaining = snapshot.PREFLIGHT_BYTES
     for _ in range(count):
-        fmt, size = _FORMAT.unpack_from(data, offset)
-        offset += _FORMAT.size
-        end = offset + size
-        if not size or end > len(data) or fmt in saved or not cb.is_snapshot_eligible_format(fmt):
+        fmt, size = _FORMAT.unpack(_read_exact(pipe, _FORMAT.size))
+        if not 0 < size <= remaining or fmt in saved or not cb.is_snapshot_eligible_format(fmt):
             raise ValueError('invalid clipboard preflight format')
-        saved[fmt] = data[offset:end]
-        offset = end
-    if offset != len(data):
+        saved[fmt] = _read_exact(pipe, size)
+        remaining -= size
+    if pipe.read(1):
         raise ValueError('unexpected clipboard preflight bytes')
     saved.preflight = True
     saved.source_seq = sequence
@@ -93,66 +115,119 @@ def _read_result(cb, data):
 
 
 def capture(cb, deadline):
-    """Wait for a private pipe while the parent leaves OpenClipboard alone."""
+    """Give the one-shot helper separate startup and clipboard read budgets."""
+    started = cb.time.monotonic()
+    budget = deadline - started
+    timeout = Unsaveable(UnsaveableKind.HUNG_OWNER)
+    unreadable = Unsaveable(UnsaveableKind.UNREADABLE)
+    if budget <= 0:
+        return timeout
+    deadline = started + _STARTUP_TIMEOUT_S
     try:
         station = _window_station()
         if not station:
-            return Unsaveable(UnsaveableKind.UNREADABLE)
+            return unreadable
         process = subprocess.Popen(
-            [*_worker_command(), str(deadline), station],
+            [*_worker_command(), str(budget), station],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             close_fds=True, creationflags=subprocess.CREATE_NO_WINDOW,
             env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1'),
         )
-    except OSError:
-        return Unsaveable(UnsaveableKind.UNREADABLE)
+    except (OSError, MemoryError):
+        return unreadable
 
+    condition = threading.Condition()
+    result = []
+
+    def extend_deadline(*, ready=False):
+        nonlocal deadline
+        with condition:
+            now = cb.time.monotonic()
+            if now >= deadline:
+                raise TimeoutError
+            deadline = now + budget if ready else deadline + snapshot.LARGE_PAYLOAD_TIMEOUT_S
+            condition.notify()
+
+    def read():
+        try:
+            with process.stdout as pipe:
+                response = _read_result(cb, pipe, lambda: extend_deadline(ready=True), extend_deadline)
+        except TimeoutError:
+            response = timeout
+        except (OSError, ValueError, struct.error, MemoryError):
+            response = unreadable
+        with condition:
+            result.append(response)
+            condition.notify()
+
+    reader = threading.Thread(target=read, name='clipboard-preflight-pipe', daemon=True)
     try:
-        output, _ = process.communicate(timeout=max(0, deadline - cb.time.monotonic()))
-        if cb.time.monotonic() >= deadline:
-            return Unsaveable(UnsaveableKind.HUNG_OWNER)
-        max_bytes = snapshot.PREFLIGHT_BYTES + _HEADER.size + _FORMAT.size * (cb._MAX_SNAPSHOT_FORMATS + 2)
-        if process.returncode or len(output) > max_bytes:
-            return Unsaveable(UnsaveableKind.UNREADABLE)
-        return _read_result(cb, output)
+        reader.start()
+        with condition:
+            while not result:
+                remaining = deadline - cb.time.monotonic()
+                if remaining <= 0:
+                    return timeout
+                condition.wait(remaining)
+        remaining = deadline - cb.time.monotonic()
+        if remaining <= 0:
+            return timeout
+        if result[0] is unreadable or result[0] is timeout:
+            return result[0]
+        return unreadable if process.wait(timeout=remaining) else result[0]
     except subprocess.TimeoutExpired:
-        return Unsaveable(UnsaveableKind.HUNG_OWNER)
-    except (OSError, ValueError, struct.error):
-        return Unsaveable(UnsaveableKind.UNREADABLE)
+        return timeout
+    except (OSError, RuntimeError, MemoryError):
+        return unreadable
     finally:
         if process.poll() is None:
             try:
-                # On Windows Popen.kill calls TerminateProcess. Wait briefly
-                # for the OS to release the native lock and close the pipe.
+                # Reap only the one-shot child, releasing its clipboard and pipe.
                 process.kill()
-                process.communicate(timeout=_EXIT_GRACE_S)
+                process.wait(timeout=_EXIT_GRACE_S)
             except (OSError, subprocess.TimeoutExpired):
                 if process.poll() is None:
                     cb.logger.error('[CLIP] Clipboard preflight helper exit could not be confirmed')
+        if reader.ident is None:
+            process.stdout.close()
 
 
-def read_snapshot(cb, deadline):
-    saved = snapshot.read_preflight(cb, deadline)
-    if isinstance(saved, cb.ClipboardSnapshot) and saved.image:
-        return snapshot.image_restore_payloads(cb, saved)
-    return saved
+def read_snapshot(cb, deadline, *, admit_large=None):
+    try:
+        saved = (snapshot.read_preflight(cb, deadline, admit_large=admit_large)
+                 if admit_large is not None else snapshot.read_preflight(cb, deadline))
+        if isinstance(saved, cb.ClipboardSnapshot) and saved.image:
+            return snapshot.image_restore_payloads(cb, saved)
+        return saved
+    except (OSError, ValueError, KeyError, MemoryError, struct.error):
+        return Unsaveable(UnsaveableKind.UNREADABLE)
 
 
 def main():
-    deadline, expected_station = sys.argv[1:]
-    deadline = float(deadline)
-    if _window_station() != expected_station or not expected_station:
+    budget, expected_station = sys.argv[1:]
+    output = sys.stdout.buffer
+    if not expected_station or _window_station() != expected_station:
         saved = Unsaveable(UnsaveableKind.UNREADABLE)
-    elif time.monotonic() >= deadline:
-        saved = Unsaveable(UnsaveableKind.TIMEOUT)
     else:
-        # Suppress the standalone logger's profile-file bootstrap. Clipboard
-        # contents travel only over the anonymous binary stdout pipe.
+        # Neither profile logging nor clipboard bytes leave the private process pipe.
         logging.getLogger().addHandler(logging.NullHandler())
         from samsara import clipboard as cb
 
-        saved = read_snapshot(cb, deadline)
-    _write_result(sys.stdout.buffer, saved)
+        deadline = time.monotonic() + float(budget)
+        output.write(_READY)
+        output.flush()
+        extended = False
+
+        def admit_large(size):
+            nonlocal extended
+            if not extended:
+                output.write(_LARGE + _SIZE.pack(size))
+                output.flush()
+                extended = True
+            return deadline + snapshot.LARGE_PAYLOAD_TIMEOUT_S
+
+        saved = read_snapshot(cb, deadline, admit_large=admit_large)
+    _write_result(output, saved)
     return 0
 
 

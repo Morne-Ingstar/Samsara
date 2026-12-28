@@ -16,7 +16,7 @@ TARGET = (101, 102, 103)
 @pytest.fixture
 def rig(monkeypatch):
     state = SimpleNamespace(text="original clipboard", selected=SOURCE,
-                            target=TARGET, seq=10, copy=True, clock=0.,
+                            target=TARGET, seq=10, owner=None, copy=True, clock=0.,
                             keys=[], restored=[], snapshots=[], pasted=[])
     clip = ModuleType("pyperclip")
     keys = ModuleType("pyautogui")
@@ -24,9 +24,10 @@ def rig(monkeypatch):
     def read():
         return state.text
 
-    def copy(text):
+    def copy(text, *, owner=None):
         state.text = text
         state.seq += 1
+        state.owner = owner
 
     def hotkey(*args):
         state.keys.append(args)
@@ -39,6 +40,7 @@ def rig(monkeypatch):
     def save():
         saved = cb.ClipboardSnapshot({1: b"original format", 2: b"binary format"})
         saved.fake_text = state.text
+        saved.source_owner = state.owner
         state.snapshots.append(saved)
         return saved
 
@@ -48,16 +50,19 @@ def rig(monkeypatch):
         return saved
 
     def stage(_cb, text, *, expected_seq, expected_owner, state, before_stage):
-        if not before_stage() or expected_seq != cb.get_clipboard_sequence_number():
+        if (not before_stage() or expected_seq != cb.get_clipboard_sequence_number()
+                or expected_owner != cb._user32.GetClipboardOwner()):
             return False
-        copy(text)
-        state.update(owner=777, seq=cb.get_clipboard_sequence_number())
+        transport_owner = 777
+        copy(text, owner=transport_owner)
+        state.update(owner=transport_owner, seq=cb.get_clipboard_sequence_number())
         return True
 
     def restore(saved, *, prepared=None):
         state.restored.append(saved)
         state.text = saved.fake_text
         state.seq += 1
+        state.owner = saved.source_owner
         return True
 
     def sleep(seconds):
@@ -75,6 +80,8 @@ def rig(monkeypatch):
     monkeypatch.setattr(cb, "restore_clipboard", restore)
     monkeypatch.setattr(clipboard_snapshot, "_restore_fenced_clipboard",
                         lambda _cb, saved, **kw: restore(saved, **kw))
+    # 1536f: report the mock transport owner to the real paste fence.
+    monkeypatch.setattr(cb._user32, "GetClipboardOwner", lambda: state.owner, raising=False)
     monkeypatch.setattr(cb, "get_clipboard_sequence_number", lambda: state.seq)
     monkeypatch.setattr(cb, "_paste_target", lambda: state.target)
     monkeypatch.setattr(injection_safety, "window_integrity",

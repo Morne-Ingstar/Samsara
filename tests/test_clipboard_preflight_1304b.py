@@ -103,14 +103,11 @@ def test_png_survives_missing_bitmap_and_dib_with_pixel_equivalent_dibv5(fake, t
     fake.formats = {png: original, cb.CF_BITMAP: b'GDI handle', cb.CF_DIBV5: b'',
                     cb.CF_PALETTE: b'synthesized GDI palette'}
     fake.no_data_formats.add(cb.CF_DIBV5)
-    native_get = fake.GetClipboardData
-
-    def read(fmt):
-        assert fmt == png, 'complete PNG must prevent forcing redundant formats to render'
-        return native_get(fmt)
-
+    read = Mock(wraps=fake.GetClipboardData)
     monkeypatch.setattr(cb._user32, 'GetClipboardData', read)
     assert _deliver() is True
+    # 1536f: try a native raster before falling back to the exact PNG.
+    assert [call.args[0] for call in read.call_args_list] == [cb.CF_DIBV5, cb.CF_DIB, png]
     assert target.pasted == ['synthetic dictation'] and fake.formats[png] == original
     with clipboard_snapshot._open_dib(fake.formats[cb.CF_DIBV5]) as restored:
         assert restored.size == image.size
@@ -125,8 +122,10 @@ def test_plain_dib_restores_both_full_resolution_representations(fake, target):
     original = bitmap.getvalue()[14:]
     fake.formats = {cb.CF_DIB: original}
     assert _deliver() is True
-    assert fake.formats[cb.CF_DIB] == original and cb.CF_DIBV5 in fake.formats
-    with Image.open(BytesIO(fake.formats[fake.registered['PNG']])) as restored:
+    # 1536f: republish the native DIB. Win32 supplies DIBV5 on demand.
+    assert fake.formats[cb.CF_DIB] == original
+    assert cb.CF_DIBV5 not in fake.formats and 'PNG' not in fake.registered
+    with clipboard_snapshot._open_dib(fake.formats[cb.CF_DIB]) as restored:
         assert restored.size == image.size
         assert restored.tobytes() == image.tobytes()
 
@@ -157,6 +156,7 @@ def preflight_process(fake, monkeypatch):
     monkeypatch.setattr(worker, '_window_station', lambda: 'synthetic-station')
     process = Mock(returncode=0)
     process.poll.return_value = 0
+    process.wait.return_value = 0
 
     def launch(*args, **kwargs):
         assert fake.open_attempts == 0 and not fake.is_open
@@ -172,14 +172,17 @@ def test_stalled_helper_is_terminated_before_clipboard_publication(fake, target,
     fake.formats = {cb.CF_UNICODETEXT: _utf16('original')}
     initial_seq = fake.seq
     preflight_process.poll.return_value = None
-    preflight_process.communicate.side_effect = [
-        subprocess.TimeoutExpired('synthetic helper', 0.5), (b'', None),
-    ]
+    # 1536f: readiness starts the read budget, and a stalled read is still reaped.
+    class StalledPipe(BytesIO):
+        def read(self, size=-1):
+            if self.tell():
+                cb.time.sleep(clipboard_snapshot.PREFLIGHT_TIMEOUT_S)
+            return super().read(size)
+
+    preflight_process.stdout = StalledPipe(worker._READY)
     assert _deliver() == cb.Unsaveable(cb.UnsaveableKind.HUNG_OWNER)
     preflight_process.kill.assert_called_once_with()
-    assert [call.kwargs['timeout'] for call in preflight_process.communicate.call_args_list] == [
-        clipboard_snapshot.PREFLIGHT_TIMEOUT_S, worker._EXIT_GRACE_S,
-    ]
+    preflight_process.wait.assert_called_once_with(timeout=worker._EXIT_GRACE_S)
     assert fake.open_attempts == fake.empties == 0 and not target.pasted
     assert fake.seq == initial_seq and fake.text() == 'original'
 
@@ -195,13 +198,14 @@ def test_helper_drains_payload_larger_than_a_pipe_buffer(fake, preflight_process
     fake.open_attempts = 0
     output = BytesIO()
     worker._write_result(output, saved)
-    preflight_process.communicate.return_value = (output.getvalue(), None)
+    # 1536f: the payload is streamed after the readiness frame.
+    preflight_process.stdout = BytesIO(worker._READY + output.getvalue())
 
     received = cb.preflight_clipboard()
     assert received == original
     assert received.source_seq == fake.seq and received.source_owner == fake.owner
     assert received.preflight and received.privacy_markers == 1
-    preflight_process.communicate.assert_called_once_with(timeout=clipboard_snapshot.PREFLIGHT_TIMEOUT_S)
+    preflight_process.wait.assert_called_once_with(timeout=clipboard_snapshot.PREFLIGHT_TIMEOUT_S)
     preflight_process.kill.assert_not_called()
     assert fake.open_attempts == fake.empties == 0
 

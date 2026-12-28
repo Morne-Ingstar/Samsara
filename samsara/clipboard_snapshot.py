@@ -9,7 +9,9 @@ from typing import Dict
 PREFLIGHT_TIMEOUT_S = 0.5
 RICH_TEXT_PREFLIGHT_TIMEOUT_S = 1.1
 RICH_TEXT_CONSENT = 'paste_rich_text'
-PREFLIGHT_BYTES = 4 * 1024 * 1024
+PREFLIGHT_BYTES = 64 * 1024 * 1024
+LARGE_PAYLOAD_BYTES = 1024 * 1024
+LARGE_PAYLOAD_TIMEOUT_S = 1.5
 PREFLIGHT_PING_MS = 150
 RICH_TEXT_PING_MS = 350
 _MAX_IMAGE_PIXELS = 16 * 1024 * 1024
@@ -100,7 +102,7 @@ def _owner_process(cb, owner):
     return ''
 
 
-def read_preflight(cb, deadline):
+def read_preflight(cb, deadline, *, admit_large=None):
     """Read a sequenced snapshot, or return a typed refusal before publication."""
     api = cb._user32
     kind = UnsaveableKind
@@ -166,7 +168,7 @@ def read_preflight(cb, deadline):
         remaining = PREFLIGHT_BYTES
 
         def read(fmt):
-            nonlocal remaining
+            nonlocal remaining, deadline
             if cb.time.monotonic() >= deadline:
                 return kind.TIMEOUT
             handle = api.GetClipboardData(fmt)
@@ -179,6 +181,8 @@ def read_preflight(cb, deadline):
                 return _NO_PAYLOAD
             if size > remaining:
                 return kind.TOO_LARGE
+            if admit_large is not None and PREFLIGHT_BYTES - remaining + size >= LARGE_PAYLOAD_BYTES:
+                deadline = admit_large(PREFLIGHT_BYTES - remaining + size)
             ptr = cb._kernel32.GlobalLock(handle)
             if not ptr:
                 return kind.UNREADABLE
@@ -193,11 +197,15 @@ def read_preflight(cb, deadline):
             return None
 
         png_formats = [fmt for fmt, name in names.items() if name == 'png']
-        lossless = [*png_formats, cb.CF_DIBV5, cb.CF_DIB]
+        # Windows lists native formats before their automatic conversions.
+        dibs = [fmt for fmt in names if fmt in (cb.CF_DIB, cb.CF_DIBV5)]
+        if next((fmt for fmt in names if fmt in (cb.CF_BITMAP, *dibs)), None) == cb.CF_BITMAP:
+            dibs = [cb.CF_DIBV5, cb.CF_DIB]
+        lossless = [*dibs, *png_formats]
         image_formats = {fmt for fmt, name in names.items() if is_image_format(cb, fmt, name)}
         ordinary = [fmt for fmt in names if fmt not in image_formats]
         alternate_images = [fmt for fmt in names if fmt in image_formats and fmt not in lossless]
-        image_errors = set()
+        have_dib = False
         have_lossless = False
         for fmt in [*ordinary, *lossless, *alternate_images]:
             name = names.get(fmt, '')
@@ -211,12 +219,13 @@ def read_preflight(cb, deadline):
                 continue
             if not cb.is_snapshot_eligible_format(fmt):
                 return Unsaveable(kind.COMPLEX)
-            # One full image covers the equivalent raster formats. In
-            # particular, avoid rendering a DIB once PNG is already saved.
-            if fmt in lossless and have_lossless:
+            # Keep registered image formats independently. A native DIB
+            # supplies the equivalent standard formats through Win32.
+            if fmt in dibs and have_dib:
                 continue
             error = read(fmt)
             if error is None:
+                have_dib = have_dib or fmt in dibs
                 have_lossless = have_lossless or fmt in lossless
                 continue
             if error is _NO_PAYLOAD:
@@ -232,16 +241,9 @@ def read_preflight(cb, deadline):
                 if is_image_format(cb, fmt, name):
                     continue
                 return Unsaveable(kind.UNREADABLE)
-            if is_image_format(cb, fmt, name) and error != kind.TIMEOUT:
-                image_errors.add(error)
-            else:
-                return Unsaveable(error)
+            return Unsaveable(error)
 
         if image_formats and not have_lossless:
-            if kind.TOO_LARGE in image_errors:
-                return Unsaveable(kind.TOO_LARGE)
-            if kind.UNREADABLE in image_errors:
-                return Unsaveable(kind.UNREADABLE)
             return Unsaveable(kind.COMPLEX if image_formats & saved.keys() else kind.IMAGE)
         saved.png_format = next(iter(png_formats), None)
         saved.image = bool(image_formats)
@@ -282,45 +284,30 @@ def _open_dib(raw):
 
 
 def image_restore_payloads(cb, saved):
-    """Generate missing lossless representations before either clipboard write."""
+    """Generate a DIBV5 only when the original image is available solely as PNG."""
+    if cb.CF_DIBV5 in saved or cb.CF_DIB in saved:
+        return saved
     from PIL import Image
 
     png_id = saved.png_format or cb._user32.RegisterClipboardFormatW('PNG')
     if not png_id:
         raise OSError('could not register PNG')
-    png = saved.get(png_id)
-    dib = saved.get(cb.CF_DIBV5) or saved.get(cb.CF_DIB)
-    source = Image.open(BytesIO(png), formats=['PNG']) if png else _open_dib(dib)
-    with source:
-        if source.width * source.height > _MAX_IMAGE_PIXELS:
-            return Unsaveable(UnsaveableKind.TOO_LARGE)
-        color_profile = source.info.get('icc_profile')
+    with Image.open(BytesIO(saved[png_id]), formats=['PNG']) as image:
+        width, height = image.size
+        profile = image.info.get('icc_profile') or b''
+        pixel_bytes = 4 * width * height
         remaining = PREFLIGHT_BYTES - sum(map(len, saved.values()))
-        needs_dibv5 = cb.CF_DIBV5 not in saved
-        dibv5_size = 124 + 4 * source.width * source.height + len(color_profile or b'')
-        if needs_dibv5:
-            remaining -= dibv5_size
-            if remaining < 0:
-                return Unsaveable(UnsaveableKind.TOO_LARGE)
-        source.load()
-        if not png:
-            with BytesIO() as output:
-                source.save(output, format='PNG', icc_profile=color_profile)
-                if output.tell() > remaining:
-                    return Unsaveable(UnsaveableKind.TOO_LARGE)
-                saved[png_id] = output.getvalue()
-        if needs_dibv5:
-            # PNG pixels are straight-alpha BGRA for the DIBV5 color masks.
-            width, height = source.size
-            pixels = source.convert('RGBA').tobytes('raw', 'BGRA')
-            header = bytearray(124)
-            struct.pack_into('<IiiHHII', header, 0, 124, width, -height, 1, 32, 3, len(pixels))
-            struct.pack_into('<IIIII', header, 40, 0xFF0000, 0xFF00, 0xFF, 0xFF000000,
-                             0x4D424544 if color_profile else 0x73524742)
-            struct.pack_into('<III', header, 108, 4,
-                             124 + len(pixels) if color_profile else 0, len(color_profile or b''))
-            saved[cb.CF_DIBV5] = bytes(header) + pixels + (color_profile or b'')
+        if width * height > _MAX_IMAGE_PIXELS or 124 + pixel_bytes + len(profile) > remaining:
+            return Unsaveable(UnsaveableKind.TOO_LARGE)
+        pixels = image.convert('RGBA').tobytes('raw', 'BGRA')
+        header = bytearray(124)
+        struct.pack_into('<IiiHHII', header, 0, 124, width, -height, 1, 32, 3, len(pixels))
+        struct.pack_into('<IIIII', header, 40, 0xFF0000, 0xFF00, 0xFF, 0xFF000000,
+                         0x4D424544 if profile else 0x73524742)
+        struct.pack_into('<III', header, 108, 4, 124 + len(pixels) if profile else 0, len(profile))
+        saved[cb.CF_DIBV5] = b''.join((header, pixels, profile))
     return saved
+
 
 
 def read_snapshot(cb) -> "cb.ClipboardSnapshot":
@@ -610,10 +597,74 @@ def _prepare_handles(cb, payloads):
     return handles
 
 
+def _matches_transport(cb, published):
+    """Verify our write while OpenClipboard excludes a concurrent copy."""
+    api = cb._user32
+    if api.GetClipboardOwner() != published['owner']:
+        return False
+    sequence = cb.get_clipboard_sequence_number()
+    if not sequence:
+        raise OSError('clipboard sequence unavailable during transport verification')
+    if sequence == published['seq']:
+        return True
+
+    # CloseClipboard and readers can synthesize these from our Unicode text.
+    # The staging HWND is private to this attempt. Verify the written formats
+    # and allow only Windows' text conversions when the sequence has changed.
+    payloads = published['payloads']
+    conversions = (cb.CF_TEXT, cb.CF_OEMTEXT, cb.CF_LOCALE) if cb.CF_UNICODETEXT in payloads else ()
+    count = api.CountClipboardFormats()
+    if not len(payloads) <= count <= len(payloads) + len(conversions):
+        return False
+    missing = set(payloads)
+    fmt = 0
+    for _ in range(count):
+        fmt = api.EnumClipboardFormats(fmt)
+        if fmt not in payloads and fmt not in conversions:
+            return False
+        missing.discard(fmt)
+    if missing:
+        return False
+    for fmt, raw in payloads.items():
+        handle = api.GetClipboardData(fmt)
+        if not handle:
+            raise OSError('could not read a published clipboard format')
+        if cb._kernel32.GlobalSize(handle) < len(raw):
+            return False
+        ptr = cb._kernel32.GlobalLock(handle)
+        if not ptr:
+            raise OSError('could not lock a published clipboard format')
+        try:
+            if cb.ctypes.string_at(ptr, len(raw)) != raw:
+                return False
+        finally:
+            cb._kernel32.GlobalUnlock(handle)
+    return True
+
+
+def _baseline_transport(cb, published):
+    """Keep the post-close baseline only if it still describes our own text."""
+    api = cb._user32
+    if api.GetClipboardOwner() != published['owner']:
+        return UnsaveableKind.CHANGED
+    if published['seq'] and cb.get_clipboard_sequence_number() == published['seq']:
+        return None
+    if not cb._open_clipboard_with_retry(max_retries=5):
+        return UnsaveableKind.BUSY
+    try:
+        if not _matches_transport(cb, published):
+            return UnsaveableKind.CHANGED
+        published['seq'] = cb.get_clipboard_sequence_number()
+    finally:
+        api.CloseClipboard()
+    return None
+
+
 def _restore_fenced_clipboard(cb, saved, *, prepared):
     """Restore prepared handles while the transport window still owns the data."""
     cb._restore_status(saved, 'failed')
     owner = saved.transport_owner
+    published = getattr(saved, 'transport', None)
     complete = saved.complete
 
     def kept_newer():
@@ -632,20 +683,16 @@ def _restore_fenced_clipboard(cb, saved, *, prepared):
             return False
         if cb._user32.GetClipboardOwner() != owner:
             return kept_newer()
+        if published is not None and not _matches_transport(cb, published):
+            return kept_newer()
         if not cb._user32.EmptyClipboard():
             return False
-        for fmt, raw in payloads.items():
-            if not cb._user32.SetClipboardData(fmt, handles[fmt]):
-                # Retry once while retaining every handle already transferred.
-                cb._kernel32.GlobalFree(handles.pop(fmt))
-                try:
-                    handles[fmt] = _prepare_handle(cb, raw)
-                except OSError:
-                    failed.append(fmt)
-                    continue
-                if not cb._user32.SetClipboardData(fmt, handles[fmt]):
-                    failed.append(fmt)
-                    continue
+        for fmt in payloads:
+            handle = handles[fmt]
+            # A failed SetClipboardData leaves ownership of the handle with us.
+            if not cb._user32.SetClipboardData(fmt, handle) and not cb._user32.SetClipboardData(fmt, handle):
+                failed.append(fmt)
+                continue
             del handles[fmt]
     except Exception:
         cb._log_error("restore_clipboard failed unexpectedly")
@@ -683,6 +730,8 @@ def _stage_fenced_text(cb, text, *, expected_seq=None, expected_owner=None, stat
             if (cb.get_clipboard_sequence_number() != expected_seq
                     or (cb._user32.GetClipboardOwner() or None) != (expected_owner or None)):
                 return cb.recovery.unsaveable(UnsaveableKind.CHANGED)
+        if state is not None:
+            state['payloads'] = payloads
         if not cb._user32.EmptyClipboard():
             return False
         if state is not None:
@@ -697,9 +746,13 @@ def _stage_fenced_text(cb, text, *, expected_seq=None, expected_owner=None, stat
         return False
     finally:
         if opened:
-            if state is not None and state.get('owner'):
-                state['seq'] = cb.get_clipboard_sequence_number()
-            cb._user32.CloseClipboard()
+            try:
+                if state is not None and state.get('owner'):
+                    for fmt in handles:
+                        payloads.pop(fmt)
+                    state['seq'] = cb.get_clipboard_sequence_number()
+            finally:
+                cb._user32.CloseClipboard()
         if window and (state is None or not state.get('owner')):
             cb._user32.DestroyWindow(window)
         _free_handles(cb, handles)
@@ -773,7 +826,15 @@ def paste_with_fence(cb, text, paste_delay, restore_delay, before_paste,
             )
             if not staged:
                 return staged
+            if kind := _baseline_transport(cb, published):
+                return cb.recovery.unsaveable(kind)
             readiness = cb.wait_for_clipboard_ready(published['seq'], paste_delay)
+            if readiness == 'changed':
+                old_sequence = published['seq']
+                if kind := _baseline_transport(cb, published):
+                    return cb.recovery.unsaveable(kind)
+                if published['seq'] != old_sequence:
+                    readiness = cb.wait_for_clipboard_ready(published['seq'], paste_delay)
             if readiness != 'ready':
                 kind = UnsaveableKind.CHANGED if readiness == 'changed' else UnsaveableKind.BUSY
                 return cb.recovery.unsaveable(kind)
@@ -781,8 +842,8 @@ def paste_with_fence(cb, text, paste_delay, restore_delay, before_paste,
                 return False
             if not cb._paste_target_matches(target):
                 return False
-            if cb.get_clipboard_sequence_number() != published['seq']:
-                return cb.recovery.unsaveable(UnsaveableKind.CHANGED)
+            if kind := _baseline_transport(cb, published):
+                return cb.recovery.unsaveable(kind)
             outcome = (cb.DeliveryOutcome.UNVERIFIED if rich_source or consented
                        else cb.message_paste_to_focused_control())
             if outcome == cb.DeliveryOutcome.NOT_SENT:
@@ -790,8 +851,8 @@ def paste_with_fence(cb, text, paste_delay, restore_delay, before_paste,
             if outcome != cb.DeliveryOutcome.CONFIRMED and not getattr(outcome, 'suppress_keystroke', False):
                 if not cb._paste_target_matches(target):
                     return False
-                if cb.get_clipboard_sequence_number() != published['seq']:
-                    return cb.recovery.unsaveable(UnsaveableKind.CHANGED)
+                if kind := _baseline_transport(cb, published):
+                    return cb.recovery.unsaveable(kind)
                 pyautogui.hotkey('ctrl', 'v')
             if delivery_observer is not None:
                 delivery_observer(outcome)
@@ -811,6 +872,7 @@ def paste_with_fence(cb, text, paste_delay, restore_delay, before_paste,
                         else:
                             saved.seq = published.get('seq')
                             saved.transport_owner = owner
+                            saved.transport = published
                             if not _restore_fenced_clipboard(
                                 cb, saved, prepared=(restore_payloads, restore_handles),
                             ):

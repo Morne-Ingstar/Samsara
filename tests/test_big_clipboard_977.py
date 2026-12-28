@@ -293,12 +293,22 @@ def _refused_hold(s, caplog, reason, *, image=False):
 @pytest.mark.parametrize('size_mb', [5, 50, 100, 200])
 def test_over_cap_text_stays_on_clipboard(session, caplog, monkeypatch, size_mb):
     s = session
-    s.fake.formats = {cb.CF_UNICODETEXT: b'synthetic original text'}
-    s.fake.size_override = {cb.CF_UNICODETEXT: size_mb * 1024 * 1024}
+    # 1536f: 5 and 50 MiB are now preserved. Keep refusing the larger copies.
+    size = size_mb * 1024 * 1024
+    raw = b'x\0' * (size // 2) if size_mb <= 64 else b'synthetic original text'
+    s.fake.formats = {cb.CF_UNICODETEXT: raw}
+    s.fake.size_override = {cb.CF_UNICODETEXT: size}
     read = Mock(side_effect=s.fake.string_at)
     monkeypatch.setattr(cb.ctypes, 'string_at', read)
-    _refused_hold(s, caplog, 'too_large')
-    read.assert_not_called()
+    if size_mb <= 64:
+        assert _hold(s) is True
+        assert len(s.target.pasted) == 1 and s.fake.empties == 2
+        assert s.fake.formats[cb.CF_UNICODETEXT] == raw
+        assert read.call_args.args[1] == size
+        s.typed.assert_not_called()
+    else:
+        _refused_hold(s, caplog, 'too_large')
+        read.assert_not_called()
 
 
 @pytest.mark.parametrize('fmt, expected', [(cb.CF_DIB, 'too_large'), (cb.CF_BITMAP, 'image')])
@@ -310,8 +320,9 @@ def test_large_or_unsnapshottable_image_stays_on_clipboard(session, caplog, fmt,
 
 def test_many_formats_total_memory_budget_keeps_all_formats(session, caplog, monkeypatch):
     s = session
-    s.fake.formats = {0xC001: b'x' * (3 * 1024 * 1024), 0xC002: b'x' * (2 * 1024 * 1024)}
-    s.fake.size_override = {}
+    # 1536f: both formats fit individually, but their reported sizes total 67 MiB.
+    s.fake.formats = {0xC001: b'x' * (3 * 1024 * 1024), 0xC002: b'y'}
+    s.fake.size_override = {0xC002: 64 * 1024 * 1024}
     read = Mock(side_effect=s.fake.string_at)
     monkeypatch.setattr(cb.ctypes, 'string_at', read)
     _refused_hold(s, caplog, 'too_large')
