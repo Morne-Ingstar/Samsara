@@ -362,8 +362,9 @@ def consume_before_dispatch(app, remainder, generation, on_done):
     if remainder and consume(app, remainder):
         on_done()
         return True
-    from samsara import ava_tickets
-    return ava_tickets.consume(app, remainder, generation, on_done)
+    from samsara import ava_quick_requests, ava_tickets
+    return (ava_tickets.consume(app, remainder, generation, on_done)
+            or ava_quick_requests.consume(app, remainder, generation, on_done))
 
 
 class _EditReply:
