@@ -5,7 +5,6 @@ matching sentence and runs it in Ava's ordered worker lane, so it works with
 Ava's provider off and "ava cancel" drops a late answer. Playback goes through
 execute_canonical(), the same policy gate a spoken command uses.
 """
-# PLACEHOLDER COPY (1534): all spoken/visible replies below.
 import re
 
 _POLITE = r"(?:ava )?(?:please |can you |could you |would you )?(?:please )?"
@@ -76,16 +75,20 @@ def summarize_tickets(document):
     waiting = [row for row in rows if row.get("status") == "waiting"]
     # waiting_on is prose; a name later in it is usually someone else's step.
     mine = [row for row in waiting if re.match(r"(?:morne|owner)\b", str(row.get("waiting_on") or "").strip(), re.I)]
-    text = (f"{moving} ticket{' is' if moving == 1 else 's are'} moving and "
-            f"{len(waiting)} {'is' if len(waiting) == 1 else 'are'} waiting")
+    waiting_elsewhere = len(waiting) - len(mine)
+    waiting_text = (f"{waiting_elsewhere} is waiting on something else" if waiting_elsewhere == 1
+                    else f"{waiting_elsewhere} are waiting on other things")
+    counts = f"{waiting_text}, and {moving} {'is' if moving == 1 else 'are'} moving."
     if not mine:
-        return text + ", none of them on you."
+        return f"Nothing needs you right now, Morne. {counts}"
     newest = max(mine, key=lambda row: str(row.get("updated") or ""))
     title = " ".join(str(newest.get("title") or "untitled").split())
     if len(title) > 90:
         title = title[:90].rsplit(" ", 1)[0]
-    return (f"{text}, {len(mine)} of them on you. The latest is {newest.get('id')}, {title}. "
-            f"To hear more, say hey Ava, resume ticket {newest.get('id')}.")
+    needs = "1 ticket needs" if len(mine) == 1 else f"{len(mine)} tickets need"
+    return (f"{needs} you, Morne. Another {counts} "
+            f"The latest one for you is {newest.get('id')}, {title}. "
+            f"If you want it, say hey Ava, resume ticket {newest.get('id')}.")
 
 
 def fetch_tickets():
@@ -105,7 +108,7 @@ def _tickets_turn(app, ava, turn_queue):
     try:
         text, kind = summarize_tickets(fetch_tickets()), "success"
     except ValueError:  # CockpitError and invalid JSON are ValueErrors too.
-        text, kind = "I couldn't read your tickets. Cockpit isn't answering properly.", "warning"
+        text, kind = "I can't see your tickets right now. Nothing's lost, I just can't reach Cockpit.", "warning"
     with turn_queue.ownership_lock(app):
         if not turn_queue.can_deliver(app):
             return
@@ -121,7 +124,7 @@ def _music_turn(app, ava, turn_queue, intent, generation, utterance):
         return
     executor = getattr(app, "command_executor", None)
     if executor is None:
-        ava.speak_as(app, "Music commands aren't available.", source="SAMSARA")
+        ava.speak_as(app, "Music commands aren't available.", source="SAMSARA")  # PLACEHOLDER COPY (1534)
         ava._set_turn_outcome(app, ("Music unavailable", "warning"))
         return
     command = "play playlist" if intent["action"] == "playlist" else "play music"
@@ -132,7 +135,7 @@ def _music_turn(app, ava, turn_queue, intent, generation, utterance):
     if result.state is DispatchState.FAILED:
         # An unknown or ambiguous name was already answered by the handler.
         if not (result.detail.get("search_available") or result.detail.get("candidates")):
-            ava.speak_as(app, f"Spotify didn't start {intent['target']}.", source="SAMSARA")
+            ava.speak_as(app, "Spotify didn't start that one. You can ask me again.", source="SAMSARA")
         ava._set_turn_outcome(app, ("Music didn't start", "warning"))
         return
     ava._set_turn_outcome(app, ava._outcome_chip(app, ava._action_outcome(app, command, result)))

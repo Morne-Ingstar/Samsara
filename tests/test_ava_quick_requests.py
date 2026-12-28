@@ -120,9 +120,10 @@ def test_unknown_playlist_is_answered_once_by_the_real_music_handler(h):
         result = music.handle_playlist(app, kwargs["args"]["remainder"])
         return DispatchResult(result.state, command, command, result.detail)
     h.app.command_executor = SimpleNamespace(execute_canonical=execute)
-    h.ask("switch to the workout playlist")
+    h.ask("switch to the late night workout playlist")
     h.drain()
-    assert len(spoken) == 1 and "workout" in spoken[0]
+    # 1535 pins the approved reply and one announcement.
+    assert spoken == ["I don't have a playlist called Late Night Workout yet."]
     assert h.app._ava_turn_outcome[1] == "warning"
 
 
@@ -130,7 +131,8 @@ def test_spotify_failure_is_spoken(h):
     h.result = DispatchResult(DispatchState.FAILED, detail={"message": "timeout"})
     h.ask("switch to the chillax playlist")
     h.drain()
-    assert [text for text, _ in h.speech] == ["Spotify didn't start chillax."]
+    # 1535 pins the approved Spotify failure reply.
+    assert [text for text, _ in h.speech] == ["Spotify didn't start that one. You can ask me again."]
 
 
 def test_ticket_overview_through_http_with_ava_off(h, monkeypatch):
@@ -142,11 +144,30 @@ def test_ticket_overview_through_http_with_ava_off(h, monkeypatch):
     finally:
         context.__exit__(None, None, None)
     assert [request[:2] for request in requests] == [("GET", "/api/tickets")]
+    # 1535 pins the approved overview and separates other waiting tickets.
     assert [text for text, _ in h.speech] == [
-        "2 tickets are moving and 3 are waiting, 2 of them on you. The latest is T5, Newest one. "
-        "To hear more, say hey Ava, resume ticket T5."]
+        "2 tickets need you, Morne. Another 1 is waiting on something else, and 2 are moving. "
+        "The latest one for you is T5, Newest one. If you want it, say hey Ava, resume ticket T5."]
     assert ava_tickets.request_id("resume ticket T5") == "T5"
     assert h.completed == ["done"] and h.calls == []
+
+
+def test_ticket_overview_singular_counts():
+    rows = [ticket("T1", "working"), ticket("T2", "waiting"),
+            ticket("T3", "waiting", "Morne")]
+    assert quick.summarize_tickets({"tickets": rows}) == (
+        "1 ticket needs you, Morne. Another 1 is waiting on something else, and 1 is moving. "
+        "The latest one for you is T3, Something. If you want it, say hey Ava, resume ticket T3.")
+
+
+def test_ticket_overview_nothing_waiting_on_morne():
+    rows = [ticket("T1", "working"), ticket("T2", "reopened"),
+            ticket("T3", "waiting"), ticket("T4", "waiting", "Claude, then Morne")]
+    assert quick.summarize_tickets({"tickets": rows}) == (
+        "Nothing needs you right now, Morne. 2 are waiting on other things, and 2 are moving.")
+
+
+COCKPIT_UNREACHABLE = "I can't see your tickets right now. Nothing's lost, I just can't reach Cockpit."
 
 
 @pytest.mark.parametrize("body,status", [(DOCUMENT, 500), (b"not json", 200), ({"tickets": []}, 200), ({}, 200)])
@@ -157,7 +178,8 @@ def test_broken_cockpit_never_sounds_like_no_tickets(h, monkeypatch, body, statu
         h.drain()
     finally:
         context.__exit__(None, None, None)
-    assert len(h.speech) == 1 and h.speech[0][0].startswith("I couldn't read your tickets")
+    # 1535 pins the approved reply for invalid Cockpit responses.
+    assert [text for text, _ in h.speech] == [COCKPIT_UNREACHABLE]
 
 
 def test_cockpit_not_running(h, monkeypatch):
@@ -165,7 +187,8 @@ def test_cockpit_not_running(h, monkeypatch):
     context.__exit__(None, None, None)
     h.ask("how are my open tickets")
     h.drain()
-    assert h.speech[0][0].startswith("I couldn't read your tickets")
+    # 1535 pins the same reply when Cockpit cannot be reached.
+    assert [text for text, _ in h.speech] == [COCKPIT_UNREACHABLE]
 
 
 def test_cancel_during_lookup_says_nothing(h, monkeypatch):

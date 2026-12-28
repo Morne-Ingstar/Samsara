@@ -242,6 +242,22 @@ def test_unmatched_name_never_opens_search_until_user_says_search(playback, monk
     playback[1].try_play_async.assert_not_awaited()
 
 
+@pytest.mark.parametrize("request_text,message", [
+    ("playlist unlisted music", "I don't have a playlist called Unlisted Music yet."),
+    ("unlisted music", "No 'unlisted music' in your music library. Say search to search Spotify."),
+])
+def test_unmatched_playlist_and_song_replies(monkeypatch, request_text, message):
+    app = _app()
+    announce = Mock()
+    monkeypatch.setattr(music, "_announce", announce)
+    result = music.handle_play(app, request_text)
+    assert result.state is DispatchState.FAILED
+    assert result.detail["message"] == message
+    assert result.detail["search_available"] is True
+    assert app._music_pending_search["query"] == "unlisted music"
+    announce.assert_called_once_with(app, message)
+
+
 def test_music_search_open_failure_is_announced_without_transport(playback, monkeypatch):
     app = _app()
     music.handle_play(app, 'unlisted music')

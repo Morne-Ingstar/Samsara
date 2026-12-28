@@ -710,7 +710,11 @@ def handle_play(app, remainder):
             return _music_result(DispatchState.FAILED, requested, message,
                                  candidates=[item["name"] for item in entry])
         if resolution == "none":
-            message = f"No '{requested}' in your music library. Say search to search Spotify."
+            if preferred_type == "playlist":
+                name = " ".join(word.capitalize() for word in requested.split())
+                message = f"I don't have a playlist called {name} yet."
+            else:
+                message = f"No '{requested}' in your music library. Say search to search Spotify."
             try:
                 from samsara.execution_policy import capture_generation
                 setattr(app, "_music_pending_search", {
