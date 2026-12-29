@@ -14,6 +14,8 @@ class _Capture:
     entry_id: int | None = None
     slot: object = None
     retry: bool = False
+    streaming_row: tuple | None = None
+    refused_session: object = None
 
 
 @contextmanager
@@ -33,13 +35,44 @@ def write_entry(app, **fields):
     if capture and capture.app is app and fields.get('entry_type', 'dictation') == 'dictation':
         if capture.retry and capture.entry_id:
             fields['entry_id'] = capture.entry_id
-        entry_id = app.history_db.add(**fields)
+        store = app.history_db
+        entry_id = store.add(**fields)
+        if fields.get('mode') == 'streaming' and fields.get('status') == 'success' and entry_id:
+            capture.streaming_row = (store, entry_id)
+        else:
+            capture.streaming_row = None
+        capture.refused_session = None
         if entry_id is not None:
             capture.entry_id = entry_id
         if capture.slot is not None and entry_id is not None:
             capture.slot.history_entry_id = entry_id
         return entry_id
     return app.history_db.add(**fields)
+
+
+def note_clipboard_refusal(session, text):
+    """Bind only a transport refusal to the row actually written for this take."""
+    capture = getattr(_state, 'capture', None)
+    delivery = getattr(_state, 'delivery', None)
+    if (capture and capture.app is session.app and capture.streaming_row and delivery
+            and delivery.app is session.app and delivery.entry_id == capture.streaming_row[1]
+            and delivery.generation == _generation(session.app) and delivery.fingerprint == _fingerprint(text)):
+        capture.refused_session = session
+
+
+def reconcile_parked_refusal(session, manager, text):
+    capture = getattr(_state, 'capture', None)
+    if not capture or capture.refused_session is not session:
+        return
+    capture.refused_session = None
+    store, row_id = capture.streaming_row
+    try:
+        if (store is session.app.history_db and manager.has_parked_hold
+                and manager.draft_document.text == text
+                and store.mark_stream_recovered(row_id, text.strip())):
+            session.app._notify_main_window('')
+    except Exception:
+        logging.getLogger('Samsara').warning('[HISTORY] Could not refresh parked delivery status')
 
 
 @dataclass

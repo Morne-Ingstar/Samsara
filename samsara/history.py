@@ -149,6 +149,23 @@ class HistoryManager:
             self._conn.commit()
             return ids
 
+    def matches_recovery(self, row_id, text):
+        """Check the exact retained row; a cached History card may be stale."""
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM history WHERE id=? AND entry_type='dictation' "
+                "AND privacy_reason='unverified_target' AND status NOT IN ('empty','transcribing','pending') "
+                "AND COALESCE(NULLIF(display_text,''),raw_text)=?", (row_id, text)).fetchone() is not None
+
+    def mark_stream_recovered(self, row_id, display_text):
+        """Correct the provisional status only; never recreate or unredact a row."""
+        with self._lock, self._conn:
+            return self._conn.execute(
+                "UPDATE history SET status='recovered' WHERE id=? AND mode='streaming' "
+                "AND entry_type='dictation' AND status='success' AND display_text=? "
+                "AND privacy_reason IN ('', 'unverified_target') AND TRIM(display_text)!=''",
+                (row_id, display_text)).rowcount == 1
+
     def update_status(self, row_id, status, display_text=None):
         """Update status (e.g., transcribing -> success or failed)."""
         with self._lock:

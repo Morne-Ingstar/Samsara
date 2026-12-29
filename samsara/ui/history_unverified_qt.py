@@ -41,8 +41,8 @@ def install_row(row_widget, body):
 
 def prepare_paste_again(app, row):
     """Arm an explicitly selected entry; existing paste guards remain intact."""
-    if not recoverable(row):
-        return
     from samsara import paste_again
-    paste_again.remember_history(app, {**row, 'privacy_reason': ''})
+    if not paste_again.select_history(app, row):
+        paste_again._note(app, 'This entry is not available to paste.')
+        return
     paste_again._note(app, 'Entry ready. Choose a text window, then say “paste that again”.')

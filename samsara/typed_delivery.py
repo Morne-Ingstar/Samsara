@@ -42,10 +42,9 @@ def stop_reason(receipt):
     return None
 
 
-def try_typing(app, text, reason, guard, send, foreground, result):
+def try_typing(app, text, reason, guard, send, foreground, result, *, check_privacy):
     """Return a result for a completed or stopped try, or None if paste may run."""
     from samsara import delivery_verify, flight_recorder
-    from samsara.recent_privacy import before_delivery
 
     def record(outcome):
         flight_recorder.record('inject', path='typed', why=reason,
@@ -59,7 +58,7 @@ def try_typing(app, text, reason, guard, send, foreground, result):
     before = delivery_verify.typed_snapshot(hwnd)
     if foreground() != hwnd or (guard is not None and not guard()):
         return result(False, False, reason='target_changed')
-    if not before_delivery(app, text):
+    if not check_privacy():
         return result(False, False, reason='privacy_refused')
     logging.getLogger('Samsara').info('[DELIVERY] route=typed reason=%s chars=%d', reason, len(text))
     receipt = send_to_window(send, text, hwnd)

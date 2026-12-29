@@ -140,7 +140,7 @@ def write_history(app, **fields):
     return write_entry(app, **fields)
 
 
-def before_delivery(app, text):
+def before_delivery(app, text, *, observe=None):
     """Recheck at injection, redacting History already written by hold mode.
 
     A receipt contains only metadata. No transcript is cached here. Failure to
@@ -180,4 +180,6 @@ def before_delivery(app, text):
                 notify("")  # Refresh cached Home/History labels without carrying speech.
             except Exception:
                 pass
+    if observe is not None:
+        observe(target)
     return True

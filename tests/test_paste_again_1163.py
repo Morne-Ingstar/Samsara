@@ -90,8 +90,10 @@ def test_fake_clipboard_is_restored_and_private(rig, fake, target, monkeypatch):
     monkeypatch.setattr(paste.delivery_verify, 'snapshot', lambda: None)
     monkeypatch.setattr(paste, '_editor_snapshot', lambda: None)
     monkeypatch.setattr(paste, 'flight_foreground_process_name', lambda: 'notepad.exe')
-    monkeypatch.setattr(recent_privacy, 'before_delivery', lambda *_: True)
+    # Exercise the actual privacy observer with a verified synthetic editor.
+    monkeypatch.setattr(recent_privacy, 'focused_target', lambda: recent_privacy.TargetPrivacy(''))
     app = rig.app
+    app.history = []
     app._foreground_wants_typed_injection = lambda: False
     app._flight_foreground_process_name = lambda: 'notepad.exe'
     app._record_undoable_paste = Mock()
@@ -109,20 +111,22 @@ def test_fake_clipboard_is_restored_and_private(rig, fake, target, monkeypatch):
 
 
 @pytest.mark.parametrize('status', ['success', 'failed', 'refused'])
-def test_delivered_or_failed_history_can_be_repeated(status):
+def test_history_status_alone_is_not_a_delivery_receipt(status):
     app = SimpleNamespace()
     again.remember_history(app, dict(entry_type='dictation', status=status,
                                     display_text='Synthetic formatted text.'))
+    assert again.last_text(app) == ''
+    again.remember_sent(app, 'Synthetic formatted text.')
     assert again.last_text(app) == 'Synthetic formatted text.'
     again.remember_history(app, dict(entry_type='command', display_text='paste that again'))
     assert again.last_text(app) == 'Synthetic formatted text.'
 
 
-def test_fallback_uses_latest_dictation_even_when_failed():
+def test_restart_never_reconstructs_a_receipt_from_failed_history():
     query = Mock(return_value=[{'display_text': 'Synthetic failed words.', 'status': 'failed'}])
     app = SimpleNamespace(history_store=SimpleNamespace(query=query))
-    assert again.last_text(app) == 'Synthetic failed words.'
-    query.assert_called_once_with(type_filter='dictation', limit=1)
+    assert again.last_text(app) == ''
+    query.assert_not_called()
 
 
 def test_privacy_redaction_does_not_leave_repeatable_words(monkeypatch):
@@ -130,7 +134,8 @@ def test_privacy_redaction_does_not_leave_repeatable_words(monkeypatch):
     monkeypatch.setattr(recent_privacy, 'focused_target', lambda: recent_privacy.TargetPrivacy('password_field'))
     recent_privacy.write_history(app, raw_text='Synthetic concealed', entry_type='dictation')
     assert again.last_text(app) == ''
-    again.remember_history(app, dict(display_text='Synthetic delayed privacy', entry_type='dictation'))
+    again.remember_sent(app, 'Synthetic delayed privacy')
+    assert again.last_text(app) == 'Synthetic delayed privacy'
     assert recent_privacy.before_delivery(app, 'Synthetic delayed privacy')
     assert again.last_text(app) == ''
 
@@ -168,7 +173,8 @@ def test_sentence_is_not_the_voice_command(command_entry, phrase):
 
 
 @pytest.mark.parametrize('phrase', ['paste again', 'paste that again'])
-def test_hands_free_preserves_pending_draft_even_when_exact_commands_off(monkeypatch, phrase):
+@pytest.mark.parametrize('gap_s', [0, 5])
+def test_hands_free_preserves_pending_draft_even_when_exact_commands_off(monkeypatch, phrase, gap_s):
     import dictation  # Maintained gate adapter only; never application bootstrap.
     from samsara.session_modes import SessionModeManager, SessionMode, UtteranceSignals, CommandDispatchResult
     from samsara import button_voice
@@ -185,9 +191,18 @@ def test_hands_free_preserves_pending_draft_even_when_exact_commands_off(monkeyp
         hands_free_command_probe_fn=app._probe_hands_free_command)
     manager.reset(SessionMode.DICTATE)
     signals = UtteranceSignals(True, (1.0,))
-    manager.dispatch_utterance('A synthetic finished thought.', signals)
+    from samsara.paced_prose import capture_bounds
+    second = 1_000_000_000
+    with capture_bounds(0, second):
+        assert manager.dispatch_utterance('A synthetic finished thought.', signals).kind == 'dictate_staged'
     previous = manager._draft.text
-    outcome = manager.dispatch_utterance(phrase, signals)
+    with capture_bounds((1 + gap_s) * second, (2 + gap_s) * second):
+        outcome = manager.dispatch_utterance(phrase, signals)
+    if not gap_s:
+        assert outcome.kind == 'dictate_staged'
+        assert previous.strip() in manager._draft.text and phrase in manager._draft.text.lower()
+        dispatch.assert_not_called()
+        return
     assert outcome.kind == 'hands_free_command_executed'
     assert manager._draft.text == previous and manager.mode is SessionMode.DICTATE
     dispatch.assert_called_once_with(phrase)
@@ -214,7 +229,8 @@ def test_button_on_both_real_displays_and_expiry(qapp, qt_widget_scope, rig, mon
         rig.app.live_surface = SimpleNamespace(widget=owner) if display == 'full' else None
         rig.app.listening_indicator = owner
         rig.app._schedule_ui = lambda callback: callback()
-        again.remember_history(rig.app, dict(entry_type='dictation', display_text='Synthetic saved paragraph.'))
+        rig.app._paste_again_text = ''
+        again.remember_sent(rig.app, 'Synthetic saved paragraph.')
         qapp.processEvents()
         control = owner._paste_again_control
         assert control.isVisible() and control.button.text() == 'Paste again'

@@ -28,7 +28,8 @@ def test_delivery_with_history_still_checks_and_redacts(monkeypatch, database):
     app = SimpleNamespace(history=[("synthetic", "synthetic", False)])
     concealed = []
     if database:
-        def conceal(text, reason, target):
+        def conceal(text, reason, target, *, store_unverified_text):
+            assert store_unverified_text is True
             concealed.append((text, reason, target))
             return [1]
         app.history_db = SimpleNamespace(conceal_delivery=conceal)

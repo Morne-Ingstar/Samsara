@@ -370,7 +370,15 @@ def paste_preserving_clipboard(
     either default explicitly. The policy travels on this attempt's receipt,
     so injected paste callables keep their signatures.
     """
-    ordinary_hold = _ordinary_hold_app.get() is app
+    from samsara.hold_diagnostics import delivery_context
+    from samsara.recent_privacy import before_delivery, focused_target
+    from samsara.paste_again import replay_choice
+
+    selected_history = replay_choice(app) is not None
+
+    streaming_session = delivery_context.get()
+    streaming_final = getattr(streaming_session, 'app', None) is app and feedback != 'silent'
+    ordinary_hold = _ordinary_hold_app.get() is app or streaming_final
     app._clipboard_replacement_offer = None
     if ordinary_hold:
         # Consume before UI callbacks or dispatch can enter another route.
@@ -379,6 +387,8 @@ def paste_preserving_clipboard(
     target = _dictation_target.get()
     if target is not None and target.app is not app:
         target = None
+    if streaming_final and target is None:
+        target = _DictationTarget(app, getattr(streaming_session, '_target_hwnd', None))
     target_guard = None
     if target is not None:
         def target_guard():
@@ -401,6 +411,23 @@ def paste_preserving_clipboard(
     # refuses a window Windows will not let us type into. Callers with
     # their own announcement (session outcome, hold path) check earlier;
     # this guard makes every other lane fail honestly instead of "pasting".
+    privacy_clear = False
+
+    def check_privacy():
+        nonlocal privacy_clear
+        privacy_clear = False
+        if selected_history:
+            # A new destination cannot grant permission by redacting the old
+            # History row. Require positive privacy and recheck after slow UIA.
+            privacy_clear = not focused_target().sensitive
+            return privacy_clear and before_paste is not None and before_paste()
+
+        def observe(verdict):
+            nonlocal privacy_clear
+            privacy_clear = not verdict.sensitive
+
+        return before_delivery(app, text, observe=observe)
+
     def _result(sent, confirmed, outcome=DeliveryOutcome.UNVERIFIED, reason=None):
         if target is not None and not sent and target.reason:
             reason = target.reason
@@ -410,6 +437,10 @@ def paste_preserving_clipboard(
         from samsara.hold_diagnostics import paste_result
         paste_result(text, sent, confirmed and (outcome == DeliveryOutcome.CONFIRMED
                      or app._last_delivery is not None), reason)
+        if (sent and confirmed and outcome == DeliveryOutcome.CONFIRMED and privacy_clear
+                and not clipboard_only and feedback != 'silent'):
+            from samsara.paste_again import remember_sent
+            remember_sent(app, text)
         typed_recovery = outcome in TYPED_RECOVERY_OUTCOMES
         if typed_recovery:
             saved = _recover_typed_delivery(app, text, feedback)
@@ -463,7 +494,8 @@ def paste_preserving_clipboard(
     _typed_failed = False
     if _typed_wanted:
         typed_result = typed_delivery.try_typing(app, text, typed_reason, before_paste,
-                                                  type_text_unicode_fn, get_foreground_hwnd_fn, _result)
+                                                  type_text_unicode_fn, get_foreground_hwnd_fn, _result,
+                                                  check_privacy=check_privacy)
         if typed_result is not None:
             return typed_result
         if explicit_type:
@@ -508,12 +540,14 @@ def paste_preserving_clipboard(
                 or (typing and get_foreground_hwnd_fn() != hwnd)):
             paste_target['abort'] = 'target_changed'
             return False
-        from samsara.recent_privacy import before_delivery
-        if not before_delivery(app, text):
+        if selected_history and not typing:
+            # The focused field can change inside the same window during this read.
+            app._unit_before = _editor_snapshot()
+        if not check_privacy():
             paste_target['abort'] = 'privacy_refused'
             return False
         paste_target['hwnd'] = hwnd if typing else get_foreground_hwnd_fn()
-        if not typing:
+        if not typing and not selected_history:
             app._unit_before = _editor_snapshot()
         return True
 
@@ -559,12 +593,17 @@ def paste_preserving_clipboard(
             if not clipboard_only:
                 paste_target['proof'] = delivery_verify.snapshot()
             app._unit_before = _editor_snapshot()
+            # Streaming previously checked privacy at dispatch. Preserve that
+            # check when moving it onto the fenced clipboard route: focus can
+            # move to another field within the same window during preparation.
+            if streaming_final and not check_privacy():
+                paste_target['abort'] = 'privacy_refused'
+                return False
             return staging_guard()
 
         if not staging_guard():
             return _result(False, False, reason='target_changed')
-        from samsara.recent_privacy import before_delivery
-        if not before_delivery(app, text):
+        if not check_privacy():
             return _result(False, False, reason='privacy_refused')
         receipt = {"outcome": DeliveryOutcome.SENT}
         paste_ok = paste_with_preservation_fn(
@@ -594,6 +633,8 @@ def paste_preserving_clipboard(
     else:
         receipt = {"outcome": DeliveryOutcome.SENT}
         stage_guard = {'before_stage': before_paste} if target is not None else {}
+        if selected_history:
+            stage_guard['before_stage'] = check_privacy
         paste_ok = paste_with_preservation_fn(
             text,
             paste_delay=CLIPBOARD_PASTE_DELAY,
@@ -619,6 +660,11 @@ def paste_preserving_clipboard(
         if target is not None and target.reason:
             return _result(False, False)
         refused = _result(False, False, paste_ok, reason=paste_ok.kind.value)
+        # A generic False can follow partial input or an exception after dispatch.
+        # Only the explicit fenced refusal proves no paste was sent here.
+        if streaming_final and not rich_source and not _typed_failed and fallback['reason'] is None:
+            from samsara.dictation_history import note_clipboard_refusal
+            note_clipboard_refusal(streaming_session, text)
         if rich_source and paste_ok.preflight_refusal and native_target:
             from samsara.dictation_history import recover_delivery
             recover_delivery(app, text)

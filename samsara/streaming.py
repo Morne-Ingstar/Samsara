@@ -2192,7 +2192,9 @@ class StreamingSession:
                         schedule_hold_clear(self.app)
                 else:
                     manager = self.app._ensure_session_mode_manager()
-                    kept_session_draft.park_hold(self.app, manager, text, source="failed delivery")
+                    if kept_session_draft.park_hold(self.app, manager, text, source="failed delivery"):
+                        from samsara.dictation_history import reconcile_parked_refusal
+                        reconcile_parked_refusal(self, manager, text)
                     controller = getattr(self.app, "live_surface", None)
                     if controller is not None:
                         controller.sync_draft(manager)
