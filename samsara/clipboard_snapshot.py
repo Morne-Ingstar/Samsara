@@ -20,6 +20,7 @@ RICH_TEXT_PING_MS = 350
 # busy just as a dictation ends. It is slow, not hung: wait for it.
 OWN_COPY_TIMEOUT_S = 2.5
 OWN_COPY_PING_MS = 2000
+_PM_QS_SENDMESSAGE = 0x0040 << 16  # PM_NOREMOVE
 _MAX_IMAGE_PIXELS = 16 * 1024 * 1024
 _NO_PAYLOAD = object()
 _IMAGE_NAMES = {"png", "jfif", "gif", "webp", "image/svg+xml"}
@@ -98,20 +99,41 @@ def rich_text_timeout(cb, source):
         api.CloseClipboard()
 
 
-def own_copy(cb):
-    """True when another thread of this process owns the clipboard.
-
-    The owning thread itself must never wait here: it could not answer.
-    """
+def _own_copy_thread(cb):
+    """The thread of this process that owns the clipboard, or 0."""
     try:
         owner = cb._user32.GetClipboardOwner()
         if not owner:
-            return False
+            return 0
         pid = cb.ctypes.c_ulong()
         thread = cb._user32.GetWindowThreadProcessId(owner, cb.ctypes.byref(pid))
-        return pid.value == os.getpid() and thread != threading.get_native_id()
+        return thread if pid.value == os.getpid() else 0
     except (AttributeError, OSError, TypeError):
-        return False
+        return 0
+
+
+def own_copy(cb):
+    """True when another thread of this process owns the clipboard."""
+    return _own_copy_thread(cb) not in (0, threading.get_native_id())
+
+
+def waiting_on_itself(cb):
+    """True when the caller owns the clipboard, so only it can answer the helper."""
+    return _own_copy_thread(cb) == threading.get_native_id()
+
+
+def answer_sent_messages(cb):
+    """Run messages other processes SENT to this thread, and nothing else.
+
+    Hold delivery runs on the Qt thread. After a copy inside Samsara that same
+    thread owns the clipboard, so waiting silently for the helper waited for
+    itself. PM_QS_SENDMESSAGE leaves keys, clicks, timers and queued Qt work
+    alone; this is not a nested event loop.
+    """
+    from ctypes import wintypes
+
+    message = wintypes.MSG()
+    cb._user32.PeekMessageW(cb.ctypes.byref(message), None, 0, 0, _PM_QS_SENDMESSAGE)
 
 
 def _owner_process(cb, owner):

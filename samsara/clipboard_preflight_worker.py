@@ -25,6 +25,7 @@ _SIZE = struct.Struct('<I')
 _HEADER = struct.Struct('<4sIQIHB')  # magic, sequence, HWND, PNG ID, count, flags
 _FORMAT = struct.Struct('<II')       # format ID, byte count
 _STARTUP_TIMEOUT_S = 2.0
+_ANSWER_INTERVAL_S = 0.01
 _EXIT_GRACE_S = 0.075
 _MAX_REFUSAL_BYTES = 1024
 
@@ -178,12 +179,17 @@ def capture(cb, deadline):
     reader = threading.Thread(target=read, name='clipboard-preflight-pipe', daemon=True)
     try:
         reader.start()
-        with condition:
-            while not result:
+        answering = snapshot.waiting_on_itself(cb)
+        while True:
+            with condition:
+                if result:
+                    break
                 remaining = deadline - cb.time.monotonic()
                 if remaining <= 0:
                     return timeout
-                condition.wait(remaining)
+                condition.wait(min(remaining, _ANSWER_INTERVAL_S) if answering else remaining)
+            if answering:
+                snapshot.answer_sent_messages(cb)
         remaining = deadline - cb.time.monotonic()
         if remaining <= 0:
             return timeout
