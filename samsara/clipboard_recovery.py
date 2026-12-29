@@ -50,13 +50,17 @@ def loss_message(receipt, sent, outcome):
     return (IMAGE_REMOVED_CONFIRMED if outcome == 'confirmed' else IMAGE_REMOVED_UNCONFIRMED), 'warning'
 
 
-def unsaveable(kind):
-    outcome = Unsaveable(kind)
+def unsaveable(kind, *, owner_process=''):
+    outcome = Unsaveable(kind, owner_process=owner_process)
     receipt = current_attempt()
     if receipt is not None:
         receipt.unsaveable = outcome
         receipt.reason = HISTORY_NOTICE
-    logging.getLogger("Samsara").info("[CLIP] Delivery refused: unsaveable(%s)", kind.value)
+    log = logging.getLogger("Samsara")
+    if owner_process:
+        log.info("[CLIP] Delivery refused: unsaveable(%s) owner_process=%s", kind.value, owner_process)
+    else:
+        log.info("[CLIP] Delivery refused: unsaveable(%s)", kind.value)
     return outcome
 
 

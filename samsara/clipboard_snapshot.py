@@ -27,8 +27,9 @@ class UnsaveableKind(str, Enum):
     IMAGE = 'image'
     TOO_LARGE = 'too_large'
     HUNG_OWNER = 'hung_owner'
+    STARTUP_TIMEOUT = 'startup_timeout'
     BUSY = 'busy'
-    TIMEOUT = 'timeout'
+    TIMEOUT = 'read_timeout'
     UNREADABLE = 'unreadable'
     CHANGED = 'changed'
 
@@ -37,6 +38,7 @@ class UnsaveableKind(str, Enum):
 class Unsaveable:
     kind: UnsaveableKind
     preflight_refusal: bool = field(default=False, compare=False, repr=False)
+    owner_process: str = field(default='', compare=False, repr=False)
 
     def __bool__(self):
         return False
@@ -125,7 +127,7 @@ def read_preflight(cb, deadline, *, admit_large=None):
     ping_ms = RICH_TEXT_PING_MS if remaining > PREFLIGHT_TIMEOUT_S + 0.05 else PREFLIGHT_PING_MS
     if owner and (api.IsHungAppWindow(owner)
                   or not owner_answers_ping(cb, owner, ping_ms, fail_open=False)):
-        return Unsaveable(kind.HUNG_OWNER)
+        return Unsaveable(kind.HUNG_OWNER, owner_process=process)
     if cb.time.monotonic() >= deadline:
         return Unsaveable(kind.TIMEOUT)
     if not cb._open_clipboard_with_retry(max_retries=5):
@@ -794,14 +796,15 @@ def paste_with_fence(cb, text, paste_delay, restore_delay, before_paste,
                 return cb.recovery.unsaveable(UnsaveableKind.CHANGED)
             owner = cb._user32.GetClipboardOwner()
             if owner and cb._user32.IsHungAppWindow(owner):
-                return cb.recovery.unsaveable(UnsaveableKind.HUNG_OWNER)
+                return cb.recovery.unsaveable(UnsaveableKind.HUNG_OWNER, owner_process=_owner_process(cb, owner))
             source = receipt.sequence, owner
         else:
             saved = (cb.preflight_clipboard(rich_source=rich_source) if rich_source
                      else cb.preflight_clipboard())
             if isinstance(saved, Unsaveable) or not saved.source_seq:
                 kind = saved.kind if isinstance(saved, Unsaveable) else UnsaveableKind.UNREADABLE
-                refusal = cb.recovery.unsaveable(kind)
+                owner_process = saved.owner_process if isinstance(saved, Unsaveable) else ''
+                refusal = cb.recovery.unsaveable(kind, owner_process=owner_process)
                 return replace(refusal, preflight_refusal=True) if kind != UnsaveableKind.CHANGED else refusal
             source = saved.source_seq, saved.source_owner
 

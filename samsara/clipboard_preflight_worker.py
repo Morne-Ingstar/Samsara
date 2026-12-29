@@ -26,6 +26,7 @@ _HEADER = struct.Struct('<4sIQIHB')  # magic, sequence, HWND, PNG ID, count, fla
 _FORMAT = struct.Struct('<II')       # format ID, byte count
 _STARTUP_TIMEOUT_S = 2.0
 _EXIT_GRACE_S = 0.075
+_MAX_REFUSAL_BYTES = 1024
 
 
 def _window_station():
@@ -58,7 +59,10 @@ def _worker_command():
 
 def _write_result(output, saved):
     if isinstance(saved, Unsaveable):
-        output.write(saved.kind.value.encode('ascii'))
+        reason = saved.kind.value.encode('ascii')
+        if saved.owner_process:
+            reason += b'\0' + saved.owner_process.encode('utf-8')[:_MAX_REFUSAL_BYTES - len(reason) - 1]
+        output.write(reason)
         return
     flags = saved.image | (saved.privacy_markers << 1)
     output.write(_HEADER.pack(_MAGIC, saved.source_seq, saved.source_owner or 0,
@@ -89,7 +93,14 @@ def _read_result(cb, pipe, ready, admit_large):
         admit_large()
         magic = _read_exact(pipe, len(_MAGIC))
     if magic != _MAGIC:
-        return Unsaveable(UnsaveableKind((magic + pipe.read(32)).decode('ascii')))
+        data = magic + pipe.read(_MAX_REFUSAL_BYTES - len(magic) + 1)
+        if len(data) > _MAX_REFUSAL_BYTES:
+            raise ValueError('invalid clipboard preflight refusal')
+        reason, _, owner = data.partition(b'\0')
+        kind = UnsaveableKind(reason.decode('ascii'))
+        if owner and (kind != UnsaveableKind.HUNG_OWNER or any(c in owner for c in b'/\\\0\r\n')):
+            raise ValueError('invalid clipboard preflight owner')
+        return Unsaveable(kind, owner_process=owner.decode('utf-8', errors='replace'))
 
     _, sequence, owner, png_format, count, flags = _HEADER.unpack(
         magic + _read_exact(pipe, _HEADER.size - len(_MAGIC)))
@@ -118,10 +129,12 @@ def capture(cb, deadline):
     """Give the one-shot helper separate startup and clipboard read budgets."""
     started = cb.time.monotonic()
     budget = deadline - started
-    timeout = Unsaveable(UnsaveableKind.HUNG_OWNER)
+    startup_timeout = Unsaveable(UnsaveableKind.STARTUP_TIMEOUT)
+    read_timeout = Unsaveable(UnsaveableKind.TIMEOUT)
+    timeout = startup_timeout
     unreadable = Unsaveable(UnsaveableKind.UNREADABLE)
     if budget <= 0:
-        return timeout
+        return read_timeout
     deadline = started + _STARTUP_TIMEOUT_S
     try:
         station = _window_station()
@@ -140,11 +153,13 @@ def capture(cb, deadline):
     result = []
 
     def extend_deadline(*, ready=False):
-        nonlocal deadline
+        nonlocal deadline, timeout
         with condition:
             now = cb.time.monotonic()
             if now >= deadline:
                 raise TimeoutError
+            if ready:
+                timeout = read_timeout
             deadline = now + budget if ready else deadline + snapshot.LARGE_PAYLOAD_TIMEOUT_S
             condition.notify()
 
@@ -172,7 +187,7 @@ def capture(cb, deadline):
         remaining = deadline - cb.time.monotonic()
         if remaining <= 0:
             return timeout
-        if result[0] is unreadable or result[0] is timeout:
+        if result[0] is unreadable or result[0] is startup_timeout or result[0] is read_timeout:
             return result[0]
         return unreadable if process.wait(timeout=remaining) else result[0]
     except subprocess.TimeoutExpired:

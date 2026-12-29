@@ -180,7 +180,8 @@ def test_stalled_helper_is_terminated_before_clipboard_publication(fake, target,
             return super().read(size)
 
     preflight_process.stdout = StalledPipe(worker._READY)
-    assert _deliver() == cb.Unsaveable(cb.UnsaveableKind.HUNG_OWNER)
+    # 1554b: readiness was received, but the read budget expired.
+    assert _deliver() == cb.Unsaveable(cb.UnsaveableKind.TIMEOUT)
     preflight_process.kill.assert_called_once_with()
     preflight_process.wait.assert_called_once_with(timeout=worker._EXIT_GRACE_S)
     assert fake.open_attempts == fake.empties == 0 and not target.pasted

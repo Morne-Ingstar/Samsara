@@ -29,7 +29,7 @@ REFUSALS = {
     'unsupported': cb.UnsaveableKind.COMPLEX,
     'nonrendering': cb.UnsaveableKind.IMAGE,
     'backup_failed': cb.UnsaveableKind.UNREADABLE,
-    'backup_timeout': cb.UnsaveableKind.HUNG_OWNER,
+    'backup_timeout': cb.UnsaveableKind.STARTUP_TIMEOUT,  # 1554b: no helper readiness frame
     'late_read': cb.UnsaveableKind.TIMEOUT,
     'busy': cb.UnsaveableKind.BUSY,
 }

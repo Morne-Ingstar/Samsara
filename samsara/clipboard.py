@@ -1084,7 +1084,8 @@ def preflight_clipboard(*, rich_source=None):
         if (get_clipboard_sequence_number(), _user32.GetClipboardOwner()) != rich_source:
             return Unsaveable(UnsaveableKind.CHANGED)
         if owner and _user32.IsHungAppWindow(owner):
-            return Unsaveable(UnsaveableKind.HUNG_OWNER)
+            return Unsaveable(UnsaveableKind.HUNG_OWNER,
+                              owner_process=clipboard_snapshot._owner_process(cb, owner))
         timeout = clipboard_snapshot.rich_text_timeout(cb, rich_source)
         if get_clipboard_sequence_number() != seq:
             return Unsaveable(UnsaveableKind.CHANGED)
