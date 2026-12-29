@@ -2,7 +2,9 @@
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from io import BytesIO
+import os
 import struct
+import threading
 from typing import Dict
 
 
@@ -14,6 +16,10 @@ LARGE_PAYLOAD_BYTES = 1024 * 1024
 LARGE_PAYLOAD_TIMEOUT_S = 1.5
 PREFLIGHT_PING_MS = 150
 RICH_TEXT_PING_MS = 350
+# Text copied inside Samsara is served by our own window thread, which is often
+# busy just as a dictation ends. It is slow, not hung: wait for it.
+OWN_COPY_TIMEOUT_S = 2.5
+OWN_COPY_PING_MS = 2000
 _MAX_IMAGE_PIXELS = 16 * 1024 * 1024
 _NO_PAYLOAD = object()
 _IMAGE_NAMES = {"png", "jfif", "gif", "webp", "image/svg+xml"}
@@ -92,6 +98,22 @@ def rich_text_timeout(cb, source):
         api.CloseClipboard()
 
 
+def own_copy(cb):
+    """True when another thread of this process owns the clipboard.
+
+    The owning thread itself must never wait here: it could not answer.
+    """
+    try:
+        owner = cb._user32.GetClipboardOwner()
+        if not owner:
+            return False
+        pid = cb.ctypes.c_ulong()
+        thread = cb._user32.GetWindowThreadProcessId(owner, cb.ctypes.byref(pid))
+        return pid.value == os.getpid() and thread != threading.get_native_id()
+    except (AttributeError, OSError, TypeError):
+        return False
+
+
 def _owner_process(cb, owner):
     if owner:
         import psutil
@@ -124,7 +146,8 @@ def read_preflight(cb, deadline, *, admit_large=None):
     # more than the standard 150 ms ping. An actual hung owner still cannot
     # reach a payload read, and the worker's absolute deadline is unchanged.
     remaining = deadline - cb.time.monotonic()
-    ping_ms = RICH_TEXT_PING_MS if remaining > PREFLIGHT_TIMEOUT_S + 0.05 else PREFLIGHT_PING_MS
+    ping_ms = (OWN_COPY_PING_MS if remaining > OWN_COPY_PING_MS / 1000
+               else RICH_TEXT_PING_MS if remaining > PREFLIGHT_TIMEOUT_S + 0.05 else PREFLIGHT_PING_MS)
     if owner and (api.IsHungAppWindow(owner)
                   or not owner_answers_ping(cb, owner, ping_ms, fail_open=False)):
         return Unsaveable(kind.HUNG_OWNER, owner_process=process)

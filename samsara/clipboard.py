@@ -1089,6 +1089,8 @@ def preflight_clipboard(*, rich_source=None):
         timeout = clipboard_snapshot.rich_text_timeout(cb, rich_source)
         if get_clipboard_sequence_number() != seq:
             return Unsaveable(UnsaveableKind.CHANGED)
+    if clipboard_snapshot.own_copy(cb):
+        timeout = max(timeout, clipboard_snapshot.OWN_COPY_TIMEOUT_S)
     saved = clipboard_preflight_worker.capture(cb, time.monotonic() + timeout)
     if rich_source and not isinstance(saved, Unsaveable) and (saved.source_owner or None) != (owner or None):
         return Unsaveable(UnsaveableKind.CHANGED)
