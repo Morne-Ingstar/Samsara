@@ -193,6 +193,9 @@ def test_notice_resizes_only_away_from_dock_and_preserves_text_distance(qapp, fo
     c = controller(qapp, Screen('synthetic', Rect(0, 0, 1920, 1040), True),
                    Placement(edge, .5, free_cx=.4, free_cy=.4))
     w = c.widget
+    # 1513d: this animation test feeds views directly, so the controller's model poll
+    # would replace the synthetic notice with its unrelated idle view.
+    w._expiry_timer.stop()
     try:
         base = replace(parked('One.\nTwo.\nThree.'), form=form,
                        document=DocumentState.EMPTY if form is VisibleForm.STATUS else DocumentState.EDITABLE_DRAFT)
@@ -225,3 +228,57 @@ def test_notice_resizes_only_away_from_dock_and_preserves_text_distance(qapp, fo
         assert w.y() == top
     finally:
         w.hide(); w.deleteLater()
+
+
+@pytest.mark.parametrize('form', [VisibleForm.LIVE, VisibleForm.REVIEW])
+@pytest.mark.parametrize('placement', [Placement(Edge.TOP, .5), Placement(Edge.BOTTOM, 0)],
+                         ids=['top', 'bottom-left'])
+def test_model_poll_expires_band_without_moving_parked_text(qapp, form, placement):
+    from PySide6.QtTest import QSignalSpy
+    from samsara.live_surface.model import EventKind, SurfaceEvent
+
+    c = controller(qapp, Screen('synthetic', Rect(0, 0, 1920, 1040), True), placement)
+    w = c.widget
+    clock = [0.0]
+    c.model._clock = lambda: clock[0]
+    text = 'One.\nTwo.\nThree.'
+    document = dict(document_id='synthetic-poll', revision=1)
+    c.model.consume(SurfaceEvent(EventKind.DOCUMENT_UPDATED, text=text, **document))
+    c.model.consume(SurfaceEvent(EventKind.DOCUMENT_PARKED, **document))
+    if form is VisibleForm.REVIEW:
+        c.model.consume(SurfaceEvent(EventKind.REVIEW_PINNED))
+    try:
+        c.drain()
+        assert w.view.form is form and w.view.document is DocumentState.PARKED_DRAFT
+        assert w._expiry_timer.isActive() and w._expiry_timer.interval() == 100
+        ticks = QSignalSpy(w._expiry_timer.timeout)
+        idle_bounds = w.geometry()
+        dock_at_bottom = placement.edge is Edge.BOTTOM
+        anchor = idle_bounds.bottom() if dock_at_bottom else idle_bounds.top()
+        distance = anchor - (w.y() + w._transcript.y())
+        message = 'Synthetic message\nSecond line'
+        # Errors without a TTL represent an ongoing problem.
+        c.model.consume(SurfaceEvent(EventKind.NOTICE, notice=NoticeKind.ERROR, message=message, ttl_s=4))
+        c.drain()
+        expires_at = w.view.notice.expires_at
+        clock[0] = expires_at - .001
+        assert ticks.wait(1000)
+        assert w._band.isVisible() and w._band.label.text() == f"error: {message}"
+        assert w.height() == idle_bounds.height() + w._band.height()
+        assert not w._band.geometry().intersects(w._transcript.geometry())
+        assert (w.geometry().bottom() if dock_at_bottom else w.y()) == anchor
+        if dock_at_bottom:
+            assert w.x() == idle_bounds.x()
+            assert anchor - (w.y() + w._transcript.y()) == distance
+        assert w._transcript.toPlainText() == text
+
+        clock[0] = expires_at
+        assert ticks.wait(1000)
+        assert w._expiry_timer.isActive()
+        assert w.view.notice.kind is NoticeKind.NONE and not w._band.isVisible()
+        assert w.view.form is form and w.view.document is DocumentState.PARKED_DRAFT
+        assert w.geometry() == idle_bounds
+        assert w._transcript.toPlainText() == text
+        assert anchor - (w.y() + w._transcript.y()) == distance
+    finally:
+        c.close()

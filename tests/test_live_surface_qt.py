@@ -160,7 +160,18 @@ def test_compact_header_reserves_text_and_only_quiet_clear_chrome(qapp, form):
         content = widget.card_content_rect
         # 658 reserves a separate action row, never the transcript's width.
         action_row = 34 if capture is CaptureState.HANDS_FREE_LISTENING else 0
-        assert widget._transcript.y() == content.y() + 44 + 8 + action_row
+        # 1513d: the header keeps its 44 DIP minimum and grows for the labels.
+        lane, state = widget._lane, widget._state
+        for label in (lane, state):
+            assert label.isVisible()
+            assert content.contains(label.geometry())
+            assert label.width() >= label.minimumSizeHint().width()
+            assert label.height() >= label.heightForWidth(label.width())
+        assert lane.y() == content.y()
+        assert state.y() == lane.geometry().bottom() + 1
+        header_bottom = state.geometry().bottom() + 1
+        assert header_bottom - content.y() >= 44
+        assert widget._transcript.y() == header_bottom + 8 + action_row
         assert widget._transcript.height() >= 24
         assert widget._transcript.x() == content.x()
         assert widget._transcript.width() == content.width()

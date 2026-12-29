@@ -35,8 +35,11 @@ CONNECTOR = 4
 CARD_RADIUS = 12
 CARD_INSET = 8
 HEADER_HEIGHT = 44
+STATE_ICON_SPACE = 26
 REGION_GAP = 8
 STATUS_SIZE = (360, 132)
+STATUS_BASE_HEIGHT = 76
+STATUS_BAND_GAP = 12
 LIVE_SIZE = (500, 240)
 REVIEW_SIZE = (500, 360)
 RESIZE_DURATION_MS = 120
@@ -450,7 +453,7 @@ class LiveSurfaceWidget(QWidget):
         self._mark = _Mark(self)
         self._mark.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._lane = QLabel(self); self._lane.setObjectName("surfaceLane")
-        self._lane.setAccessibleName("Live surface lane")
+        self._lane.setAccessibleName("Live surface lane"); self._lane.setWordWrap(True)
         self._band = _FeedbackBand(self, "surfaceFeedback")
         self._secondary_band = _FeedbackBand(self, "surfaceFailure")
         self._band.dismissed.connect(self.dismiss_feedback_requested.emit)
@@ -847,16 +850,22 @@ class LiveSurfaceWidget(QWidget):
     def _form_rect(self, form: VisibleForm) -> QRect:
         target = self._base_form_rect(form)
         control = getattr(self, '_paste_again_control', None)
-        if control is None or not control.active:
-            return target
-        if form is VisibleForm.MARK:
+        if form is VisibleForm.MARK and control is not None and control.active:
             target.setWidth(target.width() + control.width() + REGION_GAP)
-        else:
-            target.setHeight(target.height() + self._paste_again_row_height(form, target.width()))
+        header_height = self._header_layout(form, target.width())[0]
+        baseline = MARK_SIZE if form in (VisibleForm.MARK, VisibleForm.DRAFT_BADGE) else HEADER_HEIGHT
+        if form is VisibleForm.STATUS:
+            # The empty card already has room for slightly taller single lines.
+            baseline = STATUS_BASE_HEIGHT - 2*CARD_INSET - STATUS_BAND_GAP
+        target.setHeight(target.height() + max(0, header_height - baseline)
+                         + (0 if form is VisibleForm.MARK else self._paste_again_row_height(form, target.width())))
         return target
 
     def _base_form_rect(self, form: VisibleForm) -> QRect:
-        if form is VisibleForm.MARK: return QRect(self.x(), self.y(), COMPACT_WIDTH, MARK_SIZE)
+        if form is VisibleForm.MARK:
+            width = max(COMPACT_WIDTH, MARK_SIZE + 2*REGION_GAP
+                        + self._state_icon_space() + self._state.minimumSizeHint().width())
+            return QRect(self.x(), self.y(), width, MARK_SIZE)
         if form is VisibleForm.DRAFT_BADGE: return QRect(self.x(), self.y(), LIVE_SIZE[0], 112)
         width = STATUS_SIZE[0] if form is VisibleForm.STATUS else LIVE_SIZE[0]
         limit = self._message_width_limit()
@@ -870,7 +879,7 @@ class LiveSurfaceWidget(QWidget):
         if self._view.secondary_notice:
             self._band_height += self._secondary_band.required_height(width-2*CARD_INSET)
         if form is VisibleForm.STATUS:
-            return QRect(self.x(), self.y(), width, 76+self._band_height+self._cleanup_row_height())
+            return QRect(self.x(), self.y(), width, STATUS_BASE_HEIGHT+self._band_height+self._cleanup_row_height())
         if self._cleanup_row_height() and parked and (not self._follow_latest or self._unread_segments):
             # Retain every existing header control and the full lane label.
             actions_width = sum(self._button_width(b, n) for b, n in
@@ -894,7 +903,6 @@ class LiveSurfaceWidget(QWidget):
             # 492: use the rendered document, including explicit newlines and
             # actual font wrapping; no minimum envelope or empty notice band.
             doc = self._transcript.document().clone()
-            doc.setDefaultFont(theme.qfont(theme.TYPE_BODY))
             # Reserve the themed bar even before Qt decides it is needed.
             doc.setTextWidth(width - 2*CARD_INSET - 10 - 2*self._transcript.frameWidth())
             document_height = ceil(doc.size().height())
@@ -943,9 +951,6 @@ class LiveSurfaceWidget(QWidget):
         position = bar.value()
         with QSignalBlocker(bar):
             self._layout_content()
-            if self._view.capture is CaptureState.UNAVAILABLE:
-                state = self._state.geometry()
-                self._state.setGeometry(state.x()+26, state.y(), max(1, state.width()-26), state.height())
             self._layout_paste_again()
             bar.setValue(bar.maximum() if self._follow_latest else position)
 
@@ -968,8 +973,7 @@ class LiveSurfaceWidget(QWidget):
         if form is VisibleForm.STATUS:
             available = self._paste_again_header_right(width) - CARD_INSET - MARK_SIZE - 12
             state_width = self._state.fontMetrics().horizontalAdvance(self._state.text())
-            if self._view.capture is CaptureState.UNAVAILABLE:
-                state_width += 26
+            state_width += self._state_icon_space()
             lane_width = self._lane.fontMetrics().horizontalAdvance(self._lane.text())
             if available >= max(state_width, lane_width) + control.width() + REGION_GAP:
                 return 0
@@ -982,18 +986,13 @@ class LiveSurfaceWidget(QWidget):
         form = self._display_form()
         if form is VisibleForm.MARK:
             x = self.width() - REGION_GAP - control.width()
-            y = (MARK_SIZE - control.height()) // 2
-            labels = (self._state,)
+            y = (self.height() - control.height()) // 2
         elif self._paste_again_row_height(form, self.width()):
             content = self.card_content_rect
             x, y = content.left(), content.bottom() + 1 - control.height()
-            labels = ()
         else:
             x = self._paste_again_header_right(self.width()) - control.width()
             y = CARD_INSET + (HEADER_HEIGHT - control.height()) // 2
-            labels = (self._lane, self._state)
-        for label in labels:
-            label.resize(max(1, min(label.width(), x - REGION_GAP - label.x())), label.height())
         control.move(x, y)
         control.show()
 
@@ -1007,6 +1006,9 @@ class LiveSurfaceWidget(QWidget):
         if callable(place):
             place()
 
+    def _sync_interface_scale(self) -> None:
+        self._relayout_paste_again()
+
     def _cleanup_visible(self) -> bool:
         return (getattr(self._controller, "idle_capture", None) is CaptureState.HANDS_FREE_LISTENING
                 or self._view.capture is CaptureState.HANDS_FREE_LISTENING)
@@ -1016,34 +1018,131 @@ class LiveSurfaceWidget(QWidget):
         occupied = bool(self._view.text.strip()) or self._chip is not None
         return 34 if self._cleanup_visible() and occupied and not correcting else 0
 
+    def _state_icon_space(self) -> int:
+        return STATE_ICON_SPACE if self._view.capture is CaptureState.UNAVAILABLE else 0
+
+    def _header_actions(self, form: VisibleForm):
+        if form is VisibleForm.STATUS:
+            actions = [(self._clear, 64)] if self._status_clearable() else []
+            if self._cleanup_visible() and not self._cleanup_row_height():
+                actions.insert(0, (self._clean_up, 0))
+            return actions
+        if self._selection is not None or self._picker_active or self._word_menu.learning:
+            return []
+        actions = [] if self._cleanup_row_height() else [(self._clear, 64)]
+        if self._cleanup_visible() and not self._cleanup_row_height():
+            actions[:0] = [(self._reread, 0), (self._clean_up, 0)]
+        if self._view.document is DocumentState.PARKED_DRAFT and self._view.text:
+            actions.insert(0, (self._insert, 132))
+        if not self._follow_latest or self._unread_segments:
+            latest = "Latest" + (f" (+{self._unread_segments})" if self._unread_segments else "")
+            self._latest.setToolTip(latest)
+            self._latest.setText("Latest" if self._view.document is DocumentState.PARKED_DRAFT
+                                 and self._chip is not None else latest)
+            actions.append((self._latest, 104))
+        return actions
+
+    def _header_layout(self, form: VisibleForm, width: int):
+        # Use the same label widths for height measurement and final placement.
+        control = getattr(self, '_paste_again_control', None)
+        retry_width = control.width() + REGION_GAP if control is not None and control.active else 0
+        icon = self._state_icon_space()
+        if form is VisibleForm.MARK:
+            x = MARK_SIZE + REGION_GAP + icon
+            state_width = max(1, width - x - REGION_GAP - retry_width)
+            height = max(MARK_SIZE, self._state.heightForWidth(state_width) + 2*REGION_GAP)
+            return height, QRect(), QRect(x, REGION_GAP, state_width, height - 2*REGION_GAP), []
+        if form is VisibleForm.DRAFT_BADGE:
+            x = 64 + icon
+            state_width = max(1, width - x - 8 - self._button_width(self._clear, 64) - REGION_GAP)
+            height = max(MARK_SIZE, self._state.heightForWidth(state_width))
+            return height, QRect(), QRect(x, CARD_INSET, state_width, height), []
+
+        x = CARD_INSET + MARK_SIZE + 12
+        right = width - CARD_INSET
+        actions = [(button, self._button_width(button, minimum))
+                   for button, minimum in self._header_actions(form)]
+        label_right = right - sum(w + REGION_GAP for _, w in actions)
+        if not self._paste_again_row_height(form, width):
+            label_right -= retry_width
+        # Wrapped labels still need room for their longest word. When controls
+        # leave less than that, give the actions a row below the header text.
+        minimum = max(self._lane.minimumSizeHint().width(), self._state.minimumSizeHint().width() + icon)
+        actions_below = bool(actions) and label_right - x < minimum
+        if actions_below:
+            label_right = right
+        lane_width = max(1, label_right - x)
+        state_width = max(1, lane_width - icon)
+        lane_height = max(HEADER_HEIGHT//2, self._lane.heightForWidth(lane_width))
+        # The lane and state share the original header height when they fit.
+        state_height = max(HEADER_HEIGHT - lane_height, 24 if icon else 0,
+                           self._state.heightForWidth(state_width))
+        lane = QRect(x, CARD_INSET, lane_width, lane_height)
+        state = QRect(x + icon, lane.bottom() + 1, state_width, state_height)
+        height = lane_height + state_height
+        y = CARD_INSET + (height + REGION_GAP if actions_below else 0)
+        placements = []
+        for button, w in reversed(actions):
+            right -= w
+            small = button in (self._clean_up, self._reread) or (button is self._clear and form is not VisibleForm.STATUS)
+            placements.append((button, QRect(right, y + (9 if small else 0), w, 26 if small else MARK_SIZE)))
+            right -= REGION_GAP
+        if actions_below:
+            height += REGION_GAP + MARK_SIZE
+        return height, lane, state, placements
+
     def _layout_content(self) -> None:
         form = self._display_form(); self._mark.setGeometry(0, 0, MARK_SIZE, MARK_SIZE); self._hide_children()
+        header_height, lane, state, actions = self._header_layout(form, self.width())
+        self._state.setGeometry(state)
+        self._state.setVisible(form in (VisibleForm.MARK, VisibleForm.DRAFT_BADGE)
+                               or not self._parked_idle(self._view))
         if form is VisibleForm.MARK:
-            self._state.setGeometry(MARK_SIZE+REGION_GAP, 0, self.width()-MARK_SIZE-2*REGION_GAP, MARK_SIZE)
-            self._state.show(); return
+            self._mark.move(0, (self.height()-MARK_SIZE)//2)
+            return
+        clear_width = self._button_width(self._clear, 64)
         if form is VisibleForm.DRAFT_BADGE:
-            self._mark.setGeometry(8, 8, MARK_SIZE, MARK_SIZE)
-            clear_width = self._button_width(self._clear, 64)
+            self._mark.move(8, 8)
             insert_width = self._button_width(self._insert, 132)
-            self._state.setGeometry(64, 8, self.width()-72-clear_width-REGION_GAP, MARK_SIZE); self._state.show()
             self._clear.setGeometry(self.width()-8-clear_width, 8, clear_width, MARK_SIZE); self._clear.show()
-            self._badge.setGeometry(16, 60, self.width()-24-insert_width-REGION_GAP, MARK_SIZE); self._badge.show()
-            self._insert.setGeometry(self.width()-8-insert_width, 60, insert_width, MARK_SIZE); self._insert.show(); return
+            self._badge.setGeometry(16, header_height+16, self.width()-24-insert_width-REGION_GAP, MARK_SIZE); self._badge.show()
+            self._insert.setGeometry(self.width()-8-insert_width, header_height+16, insert_width, MARK_SIZE); self._insert.show()
+            return
         content = self.card_content_rect
         content.adjust(0, 0, 0, -self._paste_again_row_height(form, self.width()))
-        self._mark.setGeometry(content.x(), content.y(), MARK_SIZE, MARK_SIZE)
-        state_x = content.x()+MARK_SIZE+12
-        clear_width = self._button_width(self._clear, 64)
-        self._lane.setGeometry(state_x, content.y(), content.width()-MARK_SIZE-12-clear_width-REGION_GAP, HEADER_HEIGHT//2)
-        self._state.setGeometry(state_x, content.y()+HEADER_HEIGHT//2, content.width()-MARK_SIZE-12-clear_width-REGION_GAP, HEADER_HEIGHT//2)
-        self._lane.show(); self._state.show()
-        self._state.setVisible(not self._parked_idle(self._view))
+        self._mark.move(content.topLeft())
+        self._lane.setGeometry(lane); self._lane.show()
+        for button, rect in actions:
+            button.setGeometry(rect)
+            button.show()
+
         cleanup_row = self._cleanup_row_height()
-        band_y = content.y()+HEADER_HEIGHT+12+cleanup_row
-        parked = self._view.document is DocumentState.PARKED_DRAFT
-        primary_height = self._band.required_height(content.width())
+        header_bottom = content.y() + header_height
+        correcting = form is VisibleForm.REVIEW and (
+            self._selection is not None or self._picker_active or self._word_menu.learning)
+        if self._cleanup_visible() and not correcting:
+            enabled = form is not VisibleForm.STATUS and bool(self._view.text.strip()) and self._view.document in (
+                DocumentState.EDITABLE_DRAFT, DocumentState.PARKED_DRAFT)
+            self._clean_up.setEnabled(enabled)
+            self._reread.setEnabled(enabled)
+            if cleanup_row:
+                right = content.right()+1
+                buttons = (self._clean_up,) if form is VisibleForm.STATUS else (self._clear, self._clean_up, self._reread)
+                for button in buttons:
+                    width = self._button_width(button, 64 if button is self._clear else MARK_SIZE)
+                    right -= width
+                    button.setGeometry(right, header_bottom+REGION_GAP, width, 26)
+                    button.show()
+                    right -= REGION_GAP
+
+        chip_y = header_bottom+REGION_GAP+cleanup_row
         chip_height = self._chip.required_height(content.width()) if self._chip is not None else 0
-        band_y += chip_height
+        if self._chip is not None:
+            self._chip.setGeometry(content.x(), chip_y, content.width(), chip_height)
+            self._chip.show()
+        band_gap = STATUS_BAND_GAP if form is VisibleForm.STATUS or correcting else REGION_GAP
+        band_y = header_bottom + band_gap + cleanup_row + chip_height
+        primary_height = self._band.required_height(content.width())
         self._band.setGeometry(content.x(), band_y, content.width(), primary_height)
         self._band.setVisible(primary_height > 0)
         if self._view.secondary_notice:
@@ -1051,70 +1150,11 @@ class LiveSurfaceWidget(QWidget):
                 content.width(), self._secondary_band.required_height(content.width()))
             self._secondary_band.show()
         if form is VisibleForm.STATUS:
-            clearable = self._status_clearable()
-            if clearable:
-                self._clear.setGeometry(content.right()+1-clear_width, content.y(), clear_width, MARK_SIZE); self._clear.show()
-            right = self._clear.x()-REGION_GAP if clearable else content.right()+1
-            if self._cleanup_visible():
-                width = self._button_width(self._clean_up)
-                self._clean_up.setEnabled(False)
-                self._clean_up.setGeometry(right-width, content.y()+9, width, 26); self._clean_up.show()
-                right -= width+REGION_GAP
-                self._lane.setGeometry(state_x, content.y(), max(1, right-state_x), HEADER_HEIGHT//2)
-                self._state.setGeometry(state_x, content.y()+HEADER_HEIGHT//2, max(1, right-state_x), HEADER_HEIGHT//2)
-            if cleanup_row:
-                self._clean_up.move(content.right()+1-self._clean_up.width(), content.y()+HEADER_HEIGHT+REGION_GAP)
-                right = self._clear.x()-REGION_GAP if clearable else content.right()+1
-                self._lane.setGeometry(state_x, content.y(), max(1, right-state_x), HEADER_HEIGHT//2)
-                self._state.setGeometry(state_x, content.y()+HEADER_HEIGHT//2, max(1, right-state_x), HEADER_HEIGHT//2)
-            self._layout_chip(right)
             return
-        if form is VisibleForm.REVIEW and (self._selection is not None or self._picker_active or self._word_menu.learning):
-            self._layout_chip(content.right()+1)
-            self._layout_correction(content); return
-        # Reserve each action's space once. Pending-text recovery is separate
-        # from ordinary capture, whose final is inserted automatically.
-        actions = [(self._clear, 64)]
-        if self._cleanup_visible():
-            self._clean_up.setEnabled(bool(self._view.text.strip()) and self._view.document in
-                                      (DocumentState.EDITABLE_DRAFT, DocumentState.PARKED_DRAFT))
-            if cleanup_row:
-                width = self._button_width(self._clean_up)
-                self._clear.setGeometry(content.right()+1-clear_width, content.y()+HEADER_HEIGHT+REGION_GAP, clear_width, 26)
-                self._clear.show(); actions = []
-                self._clean_up.setGeometry(self._clear.x()-REGION_GAP-width, content.y()+HEADER_HEIGHT+REGION_GAP, width, 26)
-                self._clean_up.show()
-                width = self._button_width(self._reread)
-                self._reread.setGeometry(self._clean_up.x()-REGION_GAP-width, self._clean_up.y(), width, 26)
-                self._reread.setEnabled(self._clean_up.isEnabled())
-                self._reread.show()
-            else:
-                actions.insert(0, (self._clean_up, 0))
-                actions.insert(0, (self._reread, 0))
-        if self._view.document is DocumentState.PARKED_DRAFT and self._view.text:
-            actions.insert(0, (self._insert, 132))
-        if not self._follow_latest or self._unread_segments:
-            latest = "Latest" + (f" (+{self._unread_segments})" if self._unread_segments else "")
-            self._latest.setToolTip(latest)
-            self._latest.setText("Latest" if parked and self._chip is not None else latest)
-            actions.append((self._latest, 104))
-        right = content.right()+1
-        for button, width in reversed(actions):
-            width = self._button_width(button, width)
-            right -= width
-            button.setGeometry(right, content.y()+(9 if button in (self._clean_up, self._clear, self._reread) else 0), width, 26 if button in (self._clean_up, self._clear, self._reread) else MARK_SIZE); button.show()
-            right -= REGION_GAP
-        state_x = content.x()+MARK_SIZE+12
-        self._lane.setGeometry(state_x, content.y(), max(1, right-state_x), HEADER_HEIGHT//2)
-        self._state.setGeometry(state_x, content.y()+HEADER_HEIGHT//2, max(1, right-state_x), HEADER_HEIGHT//2)
-        self._layout_chip(right)
-        y = content.y()+HEADER_HEIGHT+REGION_GAP+self._band_height+cleanup_row
-        if form in (VisibleForm.LIVE, VisibleForm.REVIEW):
-            band_y = content.y()+HEADER_HEIGHT+REGION_GAP+cleanup_row+chip_height
-            self._band.move(content.x(), band_y)
-            if self._view.secondary_notice:
-                self._secondary_band.move(content.x(), band_y+primary_height)
-            y = content.y()+HEADER_HEIGHT+REGION_GAP+cleanup_row+self._band_height
+        if correcting:
+            self._layout_correction(content, header_bottom)
+            return
+        y = chip_y+self._band_height
         from samsara.live_surface.placement import Edge
         if getattr(self, '_placement_edge', None) is Edge.BOTTOM:
             # Keep settled text at its dock distance throughout the animation.
@@ -1125,13 +1165,6 @@ class LiveSurfaceWidget(QWidget):
         self._transcript.setGeometry(content.x(), y, content.width(), available)
         self._transcript.show()
 
-    def _layout_chip(self, right):
-        if self._chip is None: return
-        content = self.card_content_rect
-        self._chip.setGeometry(content.x(), content.y()+HEADER_HEIGHT+REGION_GAP+self._cleanup_row_height(),
-                               content.width(), self._chip.required_height(content.width()))
-        self._chip.show()
-
     def _layout_row(self, controls, x: int, y: int, width: int) -> None:
         widths = [self._button_width(control) for control in controls]
         available = width - REGION_GAP*(len(controls)-1)
@@ -1139,8 +1172,8 @@ class LiveSurfaceWidget(QWidget):
         for index, control in enumerate(controls):
             w=widths[index]+base+(1 if index<rem else 0); control.setGeometry(x,y,w,MARK_SIZE); control.show(); x += w+REGION_GAP
 
-    def _layout_correction(self, content: QRect) -> None:
-        y=content.y()+HEADER_HEIGHT+REGION_GAP+self._band_height+12
+    def _layout_correction(self, content: QRect, header_bottom: int) -> None:
+        y=header_bottom+REGION_GAP+self._band_height+12
         if self._selection is not None or self._word_menu.learning:
             height = getattr(self, '_correction_transcript_height', 80)
             self._transcript.setGeometry(content.x(), y, content.width(), height)
@@ -1164,7 +1197,7 @@ class LiveSurfaceWidget(QWidget):
 
     def _update_mask(self) -> None:
         if self._display_form() is VisibleForm.MARK:
-            path=QPainterPath(); path.addRoundedRect(QRectF(0,0,self.width(),MARK_SIZE),CARD_RADIUS,CARD_RADIUS); region=QRegion(path.toFillPolygon().toPolygon())
+            path=QPainterPath(); path.addRoundedRect(QRectF(self.rect()),CARD_RADIUS,CARD_RADIUS); region=QRegion(path.toFillPolygon().toPolygon())
         else:
             path=QPainterPath(); path.addRoundedRect(QRectF(self.card_rect),CARD_RADIUS,CARD_RADIUS); region=QRegion(path.toFillPolygon().toPolygon())
         self.setMask(region)
@@ -1189,14 +1222,10 @@ class LiveSurfaceWidget(QWidget):
         self._transcript.setFont(theme.qfont(theme.TYPE_BODY))
         self._provisional.setFont(theme.qfont(theme.TYPE_BODY, italic=True)); self._badge.setFont(theme.qfont(theme.TYPE_MIN))
         self._provisional.setStyleSheet(f"QLabel#surfaceProvisional {{ color: {theme.TEXT_SECONDARY}; font-size: {theme.TYPE_BODY}px; font-style: italic; }}")
+        theme.restyle_interface_tree(self)
 
     def paintEvent(self, event: QPaintEvent) -> None:
         del event
-        if self._display_form() is VisibleForm.MARK:
-            painter=QPainter(self)
-            try: painter.setPen(QPen(theme.qcolor(theme.BORDER),1)); painter.setBrush(theme.qcolor(theme.BG1)); painter.drawRoundedRect(QRectF(.5,.5,self.width()-1,MARK_SIZE-1),CARD_RADIUS,CARD_RADIUS)
-            finally:painter.end()
-            return
         painter=QPainter(self)
         try:
             painter.setPen(QPen(theme.qcolor(theme.BORDER),1)); painter.setBrush(theme.qcolor(theme.BG1)); painter.drawRoundedRect(QRectF(self.card_rect).adjusted(.5,.5,-.5,-.5),CARD_RADIUS,CARD_RADIUS)
@@ -1205,7 +1234,7 @@ class LiveSurfaceWidget(QWidget):
                 painter.setPen(QPen(theme.qcolor(theme.BORDER_FAINT), 1))
                 painter.drawLine(CARD_INSET, y, self.width()-CARD_INSET, y)
             if self._view.capture is CaptureState.UNAVAILABLE:
-                paint_glyph(painter, FeedbackKind.ERROR, QRectF(self._state.x()-26, self._state.y(), 24, 24), theme.qcolor(theme.ERROR))
+                paint_glyph(painter, FeedbackKind.ERROR, QRectF(self._state.x()-STATE_ICON_SPACE, self._state.y(), 24, 24), theme.qcolor(theme.ERROR))
         finally:painter.end()
 
     def mousePressEvent(self,event: QMouseEvent)->None:
